@@ -1,263 +1,226 @@
+"""Desktop preview for segmentation, mask refinement, and chip OCR."""
+
+from pathlib import Path
+from queue import Empty, Queue
+import shutil
+from threading import Thread
+from time import perf_counter
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
 import cv2
 import numpy as np
-import tkinter as tk
-from tkinter import filedialog, Label, Button, Toplevel
 from PIL import Image, ImageTk
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+from chip_pipeline import (
+    ChipDetector, DEFAULT_MODEL, ROOT, YOLOE_MODEL, annotate, load_image,
+    read_chip_text, save_results,
+)
+
 
 class ObjectDetectorApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Dual Rectangle Detector")
+        root.title("Microscope OCR — Segmentation + Geometry")
+        self.image = None
+        self.path = None
+        self.chips = []
+        self.detector = None
+        self.detector_key = None
+        self.queue = Queue()
 
-        # UI Elements
-        self.label = Label(root, text="Select an Image")
-        self.label.pack()
+        controls = ttk.Frame(root, padding=10)
+        controls.pack(fill=tk.X)
+        self.select_button = ttk.Button(controls, text="Select Image", command=self.load_image)
+        self.select_button.grid(row=0, column=0, padx=4)
+        self.detect_button = ttk.Button(controls, text="Segment + Crop", command=self.detect_objects, state=tk.DISABLED)
+        self.detect_button.grid(row=0, column=1, padx=4)
+        self.histogram_button = ttk.Button(controls, text="Histogram", command=self.show_histogram, state=tk.DISABLED)
+        self.histogram_button.grid(row=0, column=2, padx=4)
+        self.save_button = ttk.Button(controls, text="Save Results", command=self.save, state=tk.DISABLED)
+        self.save_button.grid(row=0, column=3, padx=4)
 
-        self.select_button = Button(root, text="Select Image", command=self.load_image)
-        self.select_button.pack()
+        settings = ttk.Frame(root, padding=(10, 0, 10, 10))
+        settings.pack(fill=tk.X)
+        ttk.Label(settings, text="Model weights").grid(row=0, column=0, sticky="w")
+        self.model = tk.StringVar(value=str(DEFAULT_MODEL))
+        self.model_entry = ttk.Entry(settings, textvariable=self.model, width=65)
+        self.model_entry.grid(row=0, column=1, columnspan=3, sticky="ew")
+        ttk.Label(settings, text="Mode").grid(row=1, column=0, sticky="w")
+        self.mode = ttk.Combobox(settings, state="readonly", width=30,
+                                 values=("FastSAM + geometry", "YOLOE-26 visual example", "YOLOE-26 text", "Custom trained YOLO"))
+        self.mode.current(0)
+        self.mode.grid(row=1, column=1, sticky="w")
+        self.mode.bind("<<ComboboxSelected>>", self.change_mode)
+        ttk.Label(settings, text="Confidence").grid(row=1, column=2, padx=5)
+        self.confidence = ttk.Entry(settings, width=6)
+        self.confidence.insert(0, "0.4")
+        self.confidence.grid(row=1, column=3, sticky="w")
+        ttk.Label(settings, text="Text prompts (comma separated)").grid(row=2, column=0, sticky="w")
+        self.prompts = ttk.Entry(settings, width=65)
+        self.prompts.insert(0, "integrated circuit, microchip")
+        self.prompts.grid(row=2, column=1, columnspan=3, sticky="ew")
+        self.ocr = tk.BooleanVar(value=False)
+        self.ocr_button = ttk.Checkbutton(settings, text="Read markings with Tesseract", variable=self.ocr)
+        self.ocr_button.grid(row=3, column=1, sticky="w")
+        if shutil.which("tesseract") is None:
+            self.ocr_button.config(state=tk.DISABLED)
+            ttk.Label(settings, text="Install tesseract-ocr to enable OCR").grid(row=4, column=1, sticky="w")
+        settings.columnconfigure(1, weight=1)
 
-        self.detect_button = Button(root, text="Detect", command=self.detect_objects, state=tk.DISABLED)
-        self.detect_button.pack()
-        
-        self.histogram_button = Button(root, text="Show Histogram", command=self.show_histogram, state=tk.DISABLED)
-        self.histogram_button.pack()
+        self.preview = ttk.Label(root)
+        self.preview.pack(padx=10, pady=5)
+        self.status = tk.StringVar(value="Select an image. Green: mask; blue: outer rectangle; red: OCR crop.")
+        ttk.Label(root, textvariable=self.status, wraplength=800, padding=10).pack(fill=tk.X)
+        self.root.after(100, self.poll_results)
 
-        self.image_label = Label(root)
-        self.image_label.pack()
+    def change_mode(self, _event=None):
+        mode = self.mode.current()
+        if mode == 0:
+            self.model.set(str(DEFAULT_MODEL))
+            value = "0.4"
+        elif mode in (1, 2):
+            self.model.set(str(YOLOE_MODEL))
+            value = "0.15"
+        else:
+            value = "0.4"
+        self.confidence.delete(0, tk.END)
+        self.confidence.insert(0, value)
 
-        self.image_path = None
-        self.cv_image = None
-        self.gray_image = None
+    def display_image(self, image):
+        preview = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+        preview.thumbnail((800, 500))
+        self.photo = ImageTk.PhotoImage(preview)
+        self.preview.config(image=self.photo)
 
     def load_image(self):
-        self.image_path = filedialog.askopenfilename(
-            filetypes=[("Image Files", ("*.jpg", "*.jpeg", "*.png", "*.bmp", "*.tiff"))]
-        )
-        if self.image_path:
-            self.cv_image = cv2.imread(self.image_path)
-            self.gray_image = cv2.cvtColor(self.cv_image, cv2.COLOR_BGR2GRAY)
-            self.display_image(self.cv_image)
-            self.detect_button.config(state=tk.NORMAL)
-            self.histogram_button.config(state=tk.NORMAL)
-    
-    def display_image(self, image):
-        """Display image in main window."""
-        image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        image_pil = Image.fromarray(image_rgb)
-        image_pil.thumbnail((400, 400))
-        self.photo = ImageTk.PhotoImage(image_pil)
-        self.image_label.config(image=self.photo)
-
-    def show_histogram(self):
-        """Display grayscale histogram in a new window."""
-        if self.gray_image is None:
+        path = filedialog.askopenfilename(filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.avif")])
+        if not path:
             return
-            
-        # Create a new window for the histogram
-        hist_window = Toplevel(self.root)
-        hist_window.title("Image Histogram")
-        hist_window.geometry("500x400")
-        
-        # Create figure and plot
-        fig = plt.Figure(figsize=(5, 4), dpi=100)
-        ax = fig.add_subplot(111)
-        
-        # Calculate histogram
-        hist = cv2.calcHist([self.gray_image], [0], None, [256], [0, 256])
-        
-        # Plot histogram
-        ax.plot(hist, color='black')
-        ax.set_xlim([0, 256])
-        ax.set_title('Grayscale Histogram')
-        ax.set_xlabel('Pixel Intensity')
-        ax.set_ylabel('Frequency')
-        ax.grid(True, alpha=0.3)
-        
-        # Add the plot to the window
-        canvas = FigureCanvasTkAgg(fig, master=hist_window)
-        canvas.draw()
-        canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
-        
-        # Add some histogram statistics
-        stats_frame = tk.Frame(hist_window)
-        stats_frame.pack(fill=tk.X, padx=10, pady=5)
-        
-        # Calculate statistics
-        min_val = np.min(self.gray_image)
-        max_val = np.max(self.gray_image)
-        mean_val = np.mean(self.gray_image)
-        std_val = np.std(self.gray_image)
-        median_val = np.median(self.gray_image)
-        
-        # Display statistics
-        stats_text = f"Min: {min_val:.1f}  Max: {max_val:.1f}  Mean: {mean_val:.1f}  Std Dev: {std_val:.1f}  Median: {median_val:.1f}"
-        stats_label = Label(stats_frame, text=stats_text)
-        stats_label.pack()
+        try:
+            image = load_image(path)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Cannot load image", str(error))
+            return
+        self.path, self.image, self.chips = Path(path), image, []
+        self.display_image(image)
+        self.detect_button.config(state=tk.NORMAL)
+        self.histogram_button.config(state=tk.NORMAL)
+        self.save_button.config(state=tk.DISABLED)
+        self.status.set(f"Loaded {self.path.name}. FastSAM selects a prominent dark rectangular candidate.")
+
+    def set_busy(self, busy):
+        for widget in (self.select_button, self.detect_button, self.histogram_button,
+                       self.model_entry, self.confidence, self.prompts):
+            widget.config(state=tk.DISABLED if busy else tk.NORMAL)
+        self.mode.config(state=tk.DISABLED if busy else "readonly")
+        self.save_button.config(state=tk.DISABLED if busy else tk.NORMAL)
+        if shutil.which("tesseract"):
+            self.ocr_button.config(state=tk.DISABLED if busy else tk.NORMAL)
 
     def detect_objects(self):
-        if self.cv_image is None:
+        if self.image is None:
             return
+        try:
+            confidence = float(self.confidence.get())
+            if not 0 < confidence <= 1:
+                raise ValueError("Confidence must be greater than 0 and at most 1")
+            model = str(Path(self.model.get()).expanduser().resolve())
+            mode = self.mode.current()
+            prompts = [text.strip() for text in self.prompts.get().split(",") if text.strip()] if mode == 2 else None
+            if mode == 2 and not prompts:
+                raise ValueError("Enter at least one text prompt")
+        except ValueError as error:
+            messagebox.showerror("Invalid settings", str(error))
+            return
+        image, use_ocr = self.image.copy(), self.ocr.get()
+        self.set_busy(True)
+        self.status.set("Segmenting… first use downloads model weights. The window remains responsive.")
 
-        # Preprocessing steps
-        gray = cv2.cvtColor(self.cv_image, cv2.COLOR_BGR2GRAY)
-        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-        edges = cv2.Canny(blurred, 50, 150)
-        kernel = np.ones((5, 5), np.uint8)
-        closed_edges = cv2.dilate(edges, kernel, iterations=1)
+        def work():
+            started = perf_counter()
+            try:
+                key = (model, mode, tuple(prompts or []))
+                if self.detector_key != key:
+                    self.detector = None  # Release the previous model before loading another.
+                    self.detector_key = None
+                    options = dict(prompts=prompts)
+                    if mode == 3:
+                        options["reference"] = None
+                    self.detector = ChipDetector(model, **options)
+                    self.detector_key = key
+                chips = self.detector.detect(image, confidence)
+                if use_ocr:
+                    for chip in chips:
+                        read_chip_text(chip)
+                self.queue.put((chips, perf_counter() - started, None))
+            except Exception as error:
+                self.queue.put((None, 0, str(error)))
 
-        # Find contours
-        contours, _ = cv2.findContours(closed_edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        contour_img = self.cv_image.copy()
-        cv2.drawContours(contour_img, contours, -1, (255, 0, 0), 2)
+        Thread(target=work, daemon=True).start()
 
-        merged_contour_img = self.cv_image.copy()
-        verification_img = self.cv_image.copy()  # New image for verification
-        
-        largest_contour = None
-        if contours:
-            # Use the largest contour (by area) for detection.
-            largest_contour = max(contours, key=cv2.contourArea)
-            # Compute the outer (minimum area) rectangle from the largest contour.
-            outer_rect = cv2.minAreaRect(largest_contour)
-            outer_box = cv2.boxPoints(outer_rect)
-            outer_box = np.int32(outer_box)
-            cv2.drawContours(merged_contour_img, [outer_box], -1, (255, 0, 0), 2)
+    def poll_results(self):
+        try:
+            chips, elapsed, error = self.queue.get_nowait()
+        except Empty:
+            pass
+        else:
+            self.set_busy(False)
+            if error:
+                self.save_button.config(state=tk.DISABLED)
+                self.status.set(f"Segmentation failed: {error}")
+                messagebox.showerror("Segmentation failed", error)
+            else:
+                self.chips = chips
+                self.display_image(annotate(self.image, chips))
+                self.status.set(f"{len(chips)} candidate(s) in {elapsed:.2f}s. Mask confidence is not component identification confidence."
+                                if chips else "No candidate found. Try another image, a different model, or a lower confidence threshold.")
+                if chips:
+                    self.show_crops()
+        self.root.after(100, self.poll_results)
 
-            # Find the largest rectangle (red) completely inside the largest contour.
-            inner_rect, verification_points = self.largest_fitting_quad(outer_rect, largest_contour)
-            if inner_rect is not None:
-                box = cv2.boxPoints(inner_rect)
-                box = np.int32(box)
-                cv2.drawContours(merged_contour_img, [box], -1, (0, 0, 255), 2)
-                
-                # Create verification image
-                cv2.drawContours(verification_img, [largest_contour], -1, (255, 0, 0), 2)  # Draw contour
-                cv2.drawContours(verification_img, [box], -1, (0, 0, 255), 2)  # Draw inner box
-                
-                # Mark all verification points
-                for i, point in enumerate(verification_points):
-                    point_type, status, coordinates = point
-                    color = (0, 255, 0) if status else (0, 0, 255)  # Green if inside, red if outside
-                    cv2.circle(verification_img, tuple(map(int, coordinates)), 3, color, -1)
-                    # Add small text label
-                    cv2.putText(verification_img, point_type, tuple(map(int, [coordinates[0]+5, coordinates[1]+5])), 
-                              cv2.FONT_HERSHEY_SIMPLEX, 0.3, color, 1)
+    def show_crops(self):
+        window = tk.Toplevel(self.root)
+        window.title("Straightened chip crops")
+        window.photos = []
+        for i, chip in enumerate(self.chips[:12]):
+            image = Image.fromarray(cv2.cvtColor(chip.crop, cv2.COLOR_BGR2RGB))
+            image.thumbnail((360, 240))
+            photo = ImageTk.PhotoImage(image)
+            window.photos.append(photo)
+            panel = ttk.Frame(window, padding=10)
+            panel.grid(row=i // 3, column=i % 3)
+            ttk.Label(panel, text=f"{i + 1}: {chip.label}").pack()
+            ttk.Label(panel, image=photo).pack()
+            ttk.Label(panel, text=chip.text or "", wraplength=360).pack()
 
-        self.show_processing_steps(self.cv_image, gray, edges, closed_edges, contour_img, merged_contour_img, verification_img)
+    def show_histogram(self):
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        from matplotlib.figure import Figure
 
-    def largest_fitting_quad(self, outer_rect, contour):
-        """
-        Given an outer rectangle (from cv2.minAreaRect) and the contour,
-        this function searches for the largest quadrilateral that is completely contained 
-        in the contour. Each corner can have independent adjustments while maintaining a valid shape.
-        Returns a rotated rectangle in OpenCV format and verification points.
-        """
-        (cx, cy), (ow, oh), angle = outer_rect
-        best_area = 0
-        best_candidate = ((cx, cy), (0, 0), angle)  # Default minimal candidate
-        best_verification_points = []
+        gray = cv2.cvtColor(self.image, cv2.COLOR_BGR2GRAY)
+        window = tk.Toplevel(self.root)
+        window.title("Grayscale histogram")
+        figure = Figure(figsize=(5, 4))
+        axes = figure.add_subplot(111)
+        axes.plot(cv2.calcHist([gray], [0], None, [256], [0, 256]), color="black")
+        axes.set(xlim=(0, 256), xlabel="Pixel intensity", ylabel="Frequency")
+        canvas = FigureCanvasTkAgg(figure, master=window)
+        canvas.draw()
+        canvas.get_tk_widget().pack()
+        ttk.Label(window, text=f"Min {gray.min()} · Max {gray.max()} · Mean {gray.mean():.1f} · Std {gray.std():.1f} · Median {np.median(gray):.1f}").pack()
 
-        # Get the corners of the original rectangle
-        original_box = np.array(cv2.boxPoints(outer_rect))
+    def save(self):
+        directory = filedialog.askdirectory(initialdir=str(ROOT), title="Choose output folder")
+        if directory:
+            try:
+                destination = save_results(Path(directory) / self.path.name, self.image, self.chips,
+                                           source=str(self.path), model=str(self.detector.model.ckpt_path))
+            except (OSError, ValueError) as error:
+                messagebox.showerror("Cannot save results", str(error))
+                return
+            self.status.set(f"Saved masks, crops, annotated image, and results.json to {destination}")
 
-        # Fewer steps for better performance
-        steps = 11  # Try scale factors from 0.0 to 1.0 in 11 steps (resolution of 0.1)
-
-        def check_quad_inside(quad, num_samples=10):
-            # Collect verification points for visualization
-            verification_points = []
-            
-            # Check if all vertices are inside the contour
-            for i, point in enumerate(quad):
-                inside = cv2.pointPolygonTest(contour, tuple(point), False) > 0
-                verification_points.append((f"V{i}", inside, point))
-                if not inside:
-                    return False, verification_points
-
-            # Check points along each edge
-            for i in range(4):
-                p1 = quad[i]
-                p2 = quad[(i+1) % 4]
-                for j, t in enumerate(np.linspace(0, 1, num_samples)):
-                    sample_point = p1 * (1 - t) + p2 * t
-                    inside = cv2.pointPolygonTest(contour, tuple(sample_point), False) > 0
-                    verification_points.append((f"E{i}_{j}", inside, sample_point))
-                    if not inside:
-                        return False, verification_points
-
-            return True, verification_points
-
-        # Instead of a 4D search, we'll approach this differently
-        # We'll search for width and height scale independently, and then adjust corners individually
-        for sx in np.linspace(0.3, 1.0, steps):  # Start from 0.3 to avoid tiny rectangles
-            for sy in np.linspace(0.3, 1.0, steps):
-                # Create base scaled rectangle
-                scaled_rect = ((cx, cy), (ow * sx, oh * sy), angle)
-                scaled_box = np.array(cv2.boxPoints(scaled_rect))
-
-                # Now try adjusting corners with smaller deviations
-                for c1 in np.linspace(0.9, 1.0, 3):  # Corner 1 scale
-                    for c2 in np.linspace(0.9, 1.0, 3):  # Corner 2 scale
-                        for c3 in np.linspace(0.9, 1.0, 3):  # Corner 3 scale
-                            for c4 in np.linspace(0.9, 1.0, 3):  # Corner 4 scale
-                                # Apply adjustments to each corner
-                                adjusted_quad = scaled_box.copy()
-                                corner_scales = [c1, c2, c3, c4]
-
-                                for i in range(4):
-                                    vec = scaled_box[i] - np.array([cx, cy])
-                                    adjusted_quad[i] = np.array([cx, cy]) + vec * corner_scales[i]
-
-                                inside, verification_points = check_quad_inside(adjusted_quad)
-                                if inside:
-                                    # Convert back to rotated rectangle format
-                                    # This ensures we return a valid OpenCV rotated rectangle
-                                    rect = cv2.minAreaRect(np.float32(adjusted_quad))
-                                    area = rect[1][0] * rect[1][1]
-
-                                    if area > best_area:
-                                        best_area = area
-                                        best_candidate = rect
-                                        best_verification_points = verification_points
-
-        return best_candidate, best_verification_points
-
-    def show_processing_steps(self, orig_img, gray, edges, closed_edges, contour_img, merged_contour_img, verification_img=None):
-        """Displays processing steps in a grid layout."""
-        proc_window = Toplevel(self.root)
-        proc_window.title("Processing Steps")
-
-        processing_steps = [
-            ("Original Image", cv2.cvtColor(orig_img, cv2.COLOR_BGR2RGB)),
-            ("Grayscale", gray),
-            ("Edge Detection", edges),
-            ("Closed Edges", closed_edges),
-            ("Contours", cv2.cvtColor(contour_img, cv2.COLOR_BGR2RGB)),
-            ("Result", cv2.cvtColor(merged_contour_img, cv2.COLOR_BGR2RGB))
-        ]
-        
-        # Add verification image if available
-        if verification_img is not None:
-            processing_steps.append(("Verification", cv2.cvtColor(verification_img, cv2.COLOR_BGR2RGB)))
-
-        tk_images = []
-        cols = 3  # We'll use 3 columns for layout
-        
-        for i, (text, img) in enumerate(processing_steps):
-            row = i // cols
-            col = i % cols
-            
-            pil_img = Image.fromarray(img)
-            pil_img.thumbnail((250, 250))
-            tk_img = ImageTk.PhotoImage(pil_img)
-            tk_images.append(tk_img)
-
-            Label(proc_window, text=text).grid(row=row*2, column=col, padx=5, pady=2)
-            Label(proc_window, image=tk_img).grid(row=row*2+1, column=col, padx=5, pady=2)
-
-        proc_window.tk_images = tk_images
 
 if __name__ == "__main__":
     root = tk.Tk()

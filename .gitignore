@@ -1,1 +1,9 @@
-/images/temp
+/images/temp/
+main_2.py
+main_test.py
+.venv/
+.models/
+outputs/
+__pycache__/
+*.pyc
+mobileclip*.ts

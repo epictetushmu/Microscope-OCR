@@ -1,0 +1,3 @@
+-r requirements.txt
+# Tokenizer for optional YOLOE text prompts. Visual prompts/FastSAM do not need it.
+clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40

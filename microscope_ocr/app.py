@@ -1,0 +1,813 @@
+"""Daily-use desktop capture, inspection, and local scan library."""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from datetime import datetime
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import shutil
+import sys
+from urllib.parse import urlencode
+
+import cv2
+from PyQt6.QtCore import QLibraryInfo, QSettings, QSize, Qt, QTimer, QUrl
+from PyQt6.QtGui import QAction, QDesktopServices, QIcon, QKeySequence
+from PyQt6.QtWidgets import (
+    QApplication, QAbstractSpinBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QSplitter,
+    QTabWidget, QVBoxLayout, QWidget,
+)
+
+from chip_pipeline import IMAGE_EXTENSIONS, ROOT, load_image
+from .storage import ScanLibrary
+from .theme import STYLE
+from .widgets import DEFAULT_SETTINGS, ImageView, SettingsDialog
+from .workers import AnalysisWorker, CameraWorker
+
+LOGGER = logging.getLogger("microscope_ocr")
+
+
+def default_data_directory() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))) / "microscope-ocr"
+
+
+def create_application(argv=None):
+    # opencv-python sets a Qt5 plugin directory at import time. PyQt6 needs its
+    # own plugins; otherwise an ordinary desktop launch aborts before showing UI.
+    override = os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH", "")
+    if "cv2" in override:
+        os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)
+    if "cv2" in os.environ.get("QT_QPA_FONTDIR", ""):
+        os.environ.pop("QT_QPA_FONTDIR")
+    app = QApplication.instance() or QApplication(argv or [])
+    app.setApplicationName("Microscope OCR")
+    app.setOrganizationName("MicroscopeOCR")
+    app.setDesktopFileName("microscope-ocr")
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    app.setWindowIcon(QIcon(str(ROOT / "assets" / "icon.svg")))
+    return app
+
+
+def heading(text, name="eyebrow"):
+    widget = QLabel(text)
+    widget.setObjectName(name)
+    return widget
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, data_directory=None):
+        super().__init__()
+        self.library = ScanLibrary(data_directory or default_data_directory())
+        self.settings_path = self.library.root / "settings.json"
+        self.preferences = dict(DEFAULT_SETTINGS)
+        settings_warning = ""
+        if self.settings_path.exists():
+            try:
+                self.preferences.update(json.loads(self.settings_path.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                settings_warning = "Settings could not be read; using defaults. Save Settings to repair the file."
+        self.window_settings = QSettings(str(self.library.root / "window.ini"), QSettings.Format.IniFormat)
+        self.source_image = None
+        self.source_name = ""
+        self.latest_frame = None
+        self.current_id = None
+        self.camera = None
+        self.busy = False
+        self.loading_record = False
+        self.dirty = False
+        self.batch = deque()
+        self.batch_active = False
+        self.batch_saved = 0
+        self.batch_failed = 0
+        self.closing = False
+        self.setWindowTitle("Microscope OCR")
+        self.resize(1440, 900)
+        self.setMinimumSize(1080, 720)
+        self.setAcceptDrops(True)
+        self._build_ui()
+        self._build_menu()
+        self.autosave = QTimer(self)
+        self.autosave.setSingleShot(True)
+        self.autosave.setInterval(600)
+        self.autosave.timeout.connect(self.save_changes)
+        self.search_timer = QTimer(self)
+        self.search_timer.setSingleShot(True)
+        self.search_timer.setInterval(180)
+        self.search_timer.timeout.connect(self.refresh_history)
+        self.search.textChanged.connect(lambda: self.search_timer.start())
+        self.worker = AnalysisWorker(self.library, self)
+        self.worker.progress.connect(self.report_progress)
+        self.worker.completed.connect(self.analysis_finished)
+        self.worker.failed.connect(self.analysis_failed)
+        self.worker.cancelled.connect(self.analysis_cancelled)
+        self.worker.start()
+        QApplication.instance().focusChanged.connect(self.focus_changed)
+        self.refresh_history()
+        geometry = self.window_settings.value("geometry")
+        if geometry:
+            self.restoreGeometry(geometry)
+        state = self.window_settings.value("splitter")
+        if state:
+            self.splitter.restoreState(state)
+        self.update_actions()
+        if not shutil.which("tesseract"):
+            self.statusBar().showMessage("Tesseract is missing. Install tesseract-ocr before analyzing images.")
+        elif settings_warning:
+            self.statusBar().showMessage(settings_warning)
+        else:
+            self.statusBar().showMessage("Ready · Open an image or connect your microscope")
+
+    def _build_ui(self):
+        shell = QWidget()
+        root = QVBoxLayout(shell)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        header = QHBoxLayout()
+        header.setContentsMargins(22, 16, 22, 16)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(3)
+        title_box.addWidget(heading("Microscope OCR", "appTitle"))
+        title_box.addWidget(heading("Component inspection workspace", "muted"))
+        header.addLayout(title_box)
+        header.addStretch()
+        self.camera_badge = heading("CAMERA OFF", "badge")
+        header.addWidget(self.camera_badge)
+        self.open_button = QPushButton("Open image…")
+        self.open_button.clicked.connect(self.open_images)
+        header.addWidget(self.open_button)
+        self.analyze_button = QPushButton("Analyze  ·  F5")
+        self.analyze_button.setProperty("primary", True)
+        self.analyze_button.clicked.connect(self.analyze)
+        header.addWidget(self.analyze_button)
+        root.addLayout(header)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        root.addWidget(self.splitter, 1)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setMinimumWidth(220)
+        sidebar.setMaximumWidth(360)
+        left = QVBoxLayout(sidebar)
+        left.setContentsMargins(16, 20, 16, 16)
+        left.setSpacing(12)
+        left.addWidget(heading("CAPTURE"))
+        self.camera_button = QPushButton("Connect microscope")
+        self.camera_button.clicked.connect(self.toggle_camera)
+        left.addWidget(self.camera_button)
+        self.capture_button = QPushButton("Capture frame  ·  Space")
+        self.capture_button.clicked.connect(self.capture_frame)
+        left.addWidget(self.capture_button)
+        self.camera_description = heading("USB cameras are configured in Settings.", "muted")
+        self.camera_description.setWordWrap(True)
+        left.addWidget(self.camera_description)
+        left.addSpacing(12)
+        library_heading = QHBoxLayout()
+        library_heading.addWidget(heading("SCAN LIBRARY"))
+        library_heading.addStretch()
+        self.library_count = heading("0", "muted")
+        library_heading.addWidget(self.library_count)
+        left.addLayout(library_heading)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search parts, markings, notes…")
+        self.search.setClearButtonEnabled(True)
+        left.addWidget(self.search)
+        self.history = QListWidget()
+        self.history.setWordWrap(True)
+        self.history.itemClicked.connect(lambda item: self.show_scan(item.data(Qt.ItemDataRole.UserRole)))
+        self.history.itemActivated.connect(lambda item: self.show_scan(item.data(Qt.ItemDataRole.UserRole)))
+        left.addWidget(self.history, 1)
+        self.empty_history = heading("Scans save here automatically.\nYour original images stay intact.", "muted")
+        self.empty_history.setWordWrap(True)
+        left.addWidget(self.empty_history)
+        self.export_csv_button = QPushButton("Export library CSV…")
+        self.export_csv_button.clicked.connect(self.export_csv)
+        left.addWidget(self.export_csv_button)
+        settings_button = QPushButton("Settings")
+        settings_button.clicked.connect(self.open_settings)
+        left.addWidget(settings_button)
+        self.splitter.addWidget(sidebar)
+
+        workspace = QWidget()
+        center = QVBoxLayout(workspace)
+        center.setContentsMargins(16, 8, 16, 16)
+        center.setSpacing(10)
+        self.source_label = heading("YOUR WORKBENCH", "eyebrow")
+        center.addWidget(self.source_label)
+        view_tools = QHBoxLayout()
+        self.region_button = QPushButton("Select region  ·  R")
+        self.region_button.setCheckable(True)
+        self.region_button.toggled.connect(self.toggle_region)
+        view_tools.addWidget(self.region_button)
+        self.clear_region_button = QPushButton("Clear region")
+        self.clear_region_button.clicked.connect(self.clear_region)
+        view_tools.addWidget(self.clear_region_button)
+        view_tools.addStretch()
+        fit = QPushButton("Fit")
+        fit.clicked.connect(lambda: self.active_view().fit_image())
+        view_tools.addWidget(fit)
+        actual = QPushButton("100%")
+        actual.clicked.connect(lambda: self.active_view().actual_size())
+        view_tools.addWidget(actual)
+        center.addLayout(view_tools)
+        self.tabs = QTabWidget()
+        self.live_view = ImageView("Connect your microscope to see the live feed.\nCapture a frame when the marking is in focus.")
+        self.inspection_view = ImageView("A closer look starts here.\nOpen a component photo or capture a microscope frame.\n\nScroll to zoom · Drag to pan · R to select a region")
+        self.original_view = ImageView("The untouched source image will appear here.")
+        self.tabs.addTab(self.inspection_view, "Inspection")
+        self.tabs.addTab(self.original_view, "Original")
+        self.tabs.addTab(self.live_view, "Live camera")
+        self.tabs.currentChanged.connect(self.update_actions)
+        self.inspection_view.region_changed.connect(self.region_changed)
+        center.addWidget(self.tabs, 5)
+        crop_header = QHBoxLayout()
+        crop_header.addWidget(heading("MARKING DETAIL"))
+        crop_header.addStretch()
+        self.crop_status = heading("Straightened crop and OCR input", "muted")
+        crop_header.addWidget(self.crop_status)
+        center.addLayout(crop_header)
+        self.crop_tabs = QTabWidget()
+        self.crop_view = ImageView("The selected component will appear here after analysis.")
+        self.processed_view = ImageView("The image used to read the marking.")
+        self.crop_tabs.addTab(self.crop_view, "Component crop")
+        self.crop_tabs.addTab(self.processed_view, "OCR input")
+        center.addWidget(self.crop_tabs, 2)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.hide()
+        center.addWidget(self.progress)
+        self.splitter.addWidget(workspace)
+
+        inspector = QFrame()
+        inspector.setObjectName("inspector")
+        inspector.setMinimumWidth(285)
+        inspector.setMaximumWidth(430)
+        right = QVBoxLayout(inspector)
+        right.setContentsMargins(16, 20, 16, 16)
+        right.setSpacing(8)
+        right.addWidget(heading("Component details", "sectionTitle"))
+        self.result_status = heading("No scan selected", "muted")
+        self.result_status.setWordWrap(True)
+        right.addWidget(self.result_status)
+        right.addSpacing(8)
+        right.addWidget(heading("PART NUMBER"))
+        self.part = QLineEdit()
+        self.part.setPlaceholderText("Confirm or enter the part number")
+        right.addWidget(self.part)
+        self.candidates = heading("OCR suggestions will appear here.", "muted")
+        self.candidates.setWordWrap(True)
+        right.addWidget(self.candidates)
+        self.alternatives = QComboBox()
+        self.alternatives.addItem("Choose an alternate reading…", "")
+        self.alternatives.currentIndexChanged.connect(self.choose_alternative)
+        right.addWidget(self.alternatives)
+        self.details_tabs = QTabWidget()
+        reading_page = QWidget()
+        reading_layout = QVBoxLayout(reading_page)
+        reading_layout.setContentsMargins(8, 8, 8, 8)
+        self.markings = QPlainTextEdit()
+        self.markings.setPlaceholderText("Recognized markings appear here.\nCorrect misread letters and digits.")
+        self.markings.setMinimumHeight(110)
+        reading_layout.addWidget(self.markings, 1)
+        copy_row = QHBoxLayout()
+        self.copy_button = QPushButton("Copy text")
+        self.copy_button.clicked.connect(lambda: QApplication.clipboard().setText(self.markings.toPlainText()))
+        self.raw_button = QPushButton("Raw reading")
+        self.raw_button.clicked.connect(self.show_raw_reading)
+        copy_row.addWidget(self.copy_button)
+        copy_row.addWidget(self.raw_button)
+        reading_layout.addLayout(copy_row)
+        self.details_tabs.addTab(reading_page, "Markings")
+        notes_page = QWidget()
+        notes_layout = QVBoxLayout(notes_page)
+        notes_layout.setContentsMargins(8, 8, 8, 8)
+        self.notes = QPlainTextEdit()
+        self.notes.setPlaceholderText("Board reference, fault, measurements…")
+        self.notes.setMinimumHeight(110)
+        notes_layout.addWidget(self.notes)
+        self.details_tabs.addTab(notes_page, "Notes")
+        right.addWidget(self.details_tabs, 1)
+        self.save_state = heading("Changes save automatically", "muted")
+        right.addWidget(self.save_state)
+        save_row = QHBoxLayout()
+        self.save_button = QPushButton("Save changes")
+        self.save_button.setToolTip("Save corrections · Ctrl+S")
+        self.save_button.clicked.connect(self.save_changes)
+        save_row.addWidget(self.save_button)
+        self.export_button = QPushButton("Export…")
+        self.export_button.clicked.connect(self.export_scan)
+        save_row.addWidget(self.export_button)
+        right.addLayout(save_row)
+        self.search_datasheet_button = QPushButton("Search datasheet ↗")
+        self.search_datasheet_button.clicked.connect(self.search_datasheet)
+        right.addWidget(self.search_datasheet_button)
+        note = heading("Confirm the marking against the component. OCR suggestions do not verify a part match.", "muted")
+        note.setWordWrap(True)
+        right.addWidget(note)
+        self.splitter.addWidget(inspector)
+        self.splitter.setSizes([250, 850, 330])
+        self.splitter.setStretchFactor(1, 1)
+        self.setCentralWidget(shell)
+        self.cancel_button = QPushButton("Cancel scan")
+        self.cancel_button.clicked.connect(self.cancel_analysis)
+        self.cancel_button.hide()
+        self.statusBar().addPermanentWidget(self.cancel_button)
+        for field in (self.part, self.markings, self.notes):
+            field.textChanged.connect(self.mark_dirty)
+
+    def _build_menu(self):
+        file_menu = self.menuBar().addMenu("File")
+        self.open_action = QAction("Open images…", self)
+        self.open_action.setShortcut(QKeySequence.StandardKey.Open)
+        self.open_action.triggered.connect(self.open_images)
+        file_menu.addAction(self.open_action)
+        self.batch_action = QAction("Analyze folder…", self)
+        self.batch_action.triggered.connect(self.open_folder)
+        file_menu.addAction(self.batch_action)
+        action = QAction("Save corrections", self)
+        action.setShortcut(QKeySequence.StandardKey.Save)
+        action.triggered.connect(self.save_changes)
+        file_menu.addAction(action)
+        file_menu.addSeparator()
+        action = QAction("Open library folder", self)
+        action.triggered.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.library.root))))
+        file_menu.addAction(action)
+        action = QAction("Quit", self)
+        action.setShortcut(QKeySequence.StandardKey.Quit)
+        action.triggered.connect(self.close)
+        file_menu.addAction(action)
+        inspect_menu = self.menuBar().addMenu("Inspect")
+        self.analyze_action = QAction("Analyze", self)
+        self.analyze_action.setShortcut(QKeySequence("F5"))
+        self.analyze_action.triggered.connect(self.analyze)
+        inspect_menu.addAction(self.analyze_action)
+        self.capture_action = QAction("Capture frame", self)
+        self.capture_action.setShortcut(QKeySequence("Space"))
+        self.capture_action.triggered.connect(self.capture_frame)
+        inspect_menu.addAction(self.capture_action)
+        self.region_action = QAction("Select region", self)
+        self.region_action.setShortcut(QKeySequence("R"))
+        self.region_action.triggered.connect(lambda: self.region_button.toggle())
+        inspect_menu.addAction(self.region_action)
+        action = QAction("Cancel analysis", self)
+        action.setShortcut(QKeySequence("Escape"))
+        action.triggered.connect(self.cancel_analysis)
+        inspect_menu.addAction(action)
+        help_menu = self.menuBar().addMenu("Help")
+        action = QAction("Quick start", self)
+        action.triggered.connect(self.quick_start)
+        help_menu.addAction(action)
+
+    def active_view(self):
+        return (self.inspection_view, self.original_view, self.live_view)[self.tabs.currentIndex()]
+
+    def update_actions(self, *_):
+        has_source = self.source_image is not None
+        live = self.tabs.currentIndex() == 2
+        can_analyze = self.latest_frame is not None if live else has_source
+        self.analyze_button.setEnabled(can_analyze and not self.busy and bool(shutil.which("tesseract")))
+        self.analyze_action.setEnabled(self.analyze_button.isEnabled())
+        self.capture_button.setEnabled(self.latest_frame is not None and not self.busy)
+        editing = isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox))
+        self.capture_action.setEnabled(self.capture_button.isEnabled() and not editing)
+        self.open_button.setEnabled(not self.busy)
+        self.open_action.setEnabled(not self.busy)
+        self.batch_action.setEnabled(not self.busy)
+        self.history.setEnabled(not self.busy)
+        self.region_button.setEnabled((has_source or self.latest_frame is not None) and not self.busy)
+        self.region_action.setEnabled(self.region_button.isEnabled() and not editing)
+        self.clear_region_button.setEnabled(self.inspection_view.region is not None and not self.busy)
+        has_record = self.current_id is not None and not self.busy
+        for widget in (self.part, self.markings, self.notes, self.save_button,
+                       self.copy_button, self.raw_button, self.export_button, self.alternatives):
+            widget.setEnabled(has_record)
+        self.search_datasheet_button.setEnabled(has_record and bool(self.part.text().strip()))
+        self.export_csv_button.setEnabled(int(self.library_count.text() or "0") > 0)
+
+    def focus_changed(self, *_):
+        self.update_actions()
+
+    def set_busy(self, busy):
+        self.busy = busy
+        self.progress.setVisible(busy)
+        self.cancel_button.setVisible(busy)
+        self.analyze_button.setText("Analyzing…" if busy else "Analyze  ·  F5")
+        self.update_actions()
+
+    def open_images(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Open component photographs", "", "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.avif)")
+        self.import_images(paths)
+
+    def import_images(self, paths):
+        if self.busy or not paths:
+            return
+        if len(paths) == 1:
+            self.load_source(Path(paths[0]))
+        else:
+            self.start_batch(paths)
+
+    def start_batch(self, paths):
+        if self.busy or not self.save_changes():
+            return
+        self.batch = deque(Path(path) for path in paths)
+        self.batch_active = True
+        self.batch_saved = self.batch_failed = 0
+        self.next_batch()
+
+    def open_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Analyze all images in a folder")
+        if folder:
+            paths = sorted(path for path in Path(folder).iterdir() if path.suffix.lower() in IMAGE_EXTENSIONS)
+            if not paths:
+                self.problem("No supported images in this folder.")
+                return
+            self.start_batch(paths)
+
+    def load_source(self, path):
+        if not self.save_changes():
+            return False
+        try:
+            image = load_image(path)
+        except (OSError, ValueError) as error:
+            if self.batch_active:
+                self.batch_failed += 1
+                LOGGER.warning("Batch image %s: %s", path, error)
+            else:
+                self.problem(f"Cannot open {path.name}: {error}")
+            return False
+        self.set_source(image, str(path.resolve()))
+        return True
+
+    def set_source(self, image, name):
+        self.source_image, self.source_name, self.current_id = image.copy(), name, None
+        self.loading_record = True
+        self.part.clear()
+        self.markings.clear()
+        self.notes.clear()
+        self.loading_record = False
+        self.dirty = False
+        self.inspection_view.set_image(image)
+        self.original_view.set_image(image)
+        self.crop_view.clear_image()
+        self.processed_view.clear_image()
+        self.region_button.setChecked(False)
+        self.tabs.setCurrentIndex(0)
+        self.source_label.setText(f"{Path(name).name}  ·  {image.shape[1]} × {image.shape[0]}")
+        self.result_status.setText("Ready for analysis")
+        self.candidates.setText("Confirm the suggested part number after analysis.")
+        self.alternatives.blockSignals(True)
+        self.alternatives.clear()
+        self.alternatives.addItem("Choose an alternate reading…", "")
+        self.alternatives.blockSignals(False)
+        self.save_state.setText("This image will save when analyzed")
+        self.statusBar().showMessage("Image ready · F5 to analyze, or R to select a marking region")
+        self.update_actions()
+
+    def analyze(self):
+        if self.busy or not self.save_changes():
+            return
+        if self.tabs.currentIndex() == 2:
+            if self.latest_frame is None:
+                return
+            self.capture_frame()
+        if self.source_image is None:
+            return
+        self.set_busy(True)
+        self.worker.submit(self.source_image, self.source_name, self.preferences, self.inspection_view.region)
+
+    def report_progress(self, text):
+        pending = f" · {len(self.batch)} queued" if self.batch else ""
+        self.statusBar().showMessage(text + pending)
+
+    def analysis_finished(self, record):
+        self.set_busy(False)
+        self.refresh_history()
+        self.show_scan(record["id"])
+        self.statusBar().showMessage(f"Inspection saved · {record['elapsed']:.1f}s · {record['method']}")
+        if self.batch_active:
+            self.batch_saved += 1
+            QTimer.singleShot(100, self.next_batch)
+
+    def analysis_failed(self, message):
+        LOGGER.error("Analysis failed: %s", message)
+        self.set_busy(False)
+        if self.batch_active:
+            self.batch_failed += 1
+            self.statusBar().showMessage(f"Skipped image: {message}")
+            QTimer.singleShot(100, self.next_batch)
+        else:
+            self.problem(f"Analysis failed: {message}")
+
+    def analysis_cancelled(self):
+        self.batch.clear()
+        self.batch_active = False
+        self.set_busy(False)
+        self.statusBar().showMessage(f"Analysis cancelled · {self.batch_saved} earlier batch inspection(s) kept")
+
+    def cancel_analysis(self):
+        self.batch.clear()
+        if self.busy:
+            self.worker.cancel()
+            self.statusBar().showMessage("Cancelling after the current processing step…")
+
+    def next_batch(self):
+        if self.busy or self.closing:
+            return
+        while self.batch:
+            path = self.batch.popleft()
+            if self.load_source(path):
+                self.analyze()
+                return
+        if self.batch_active:
+            self.batch_active = False
+            self.statusBar().showMessage(f"Batch complete · {self.batch_saved} inspection(s) saved · {self.batch_failed} image(s) failed")
+
+    def refresh_history(self):
+        selected = self.current_id
+        self.history.clear()
+        rows = self.library.list(self.search.text())
+        for record in rows:
+            date = datetime.fromisoformat(record["created"]).astimezone().strftime("%d %b · %H:%M")
+            title = record["part"] or "Unidentified component"
+            item = QListWidgetItem(f"{title}\n{date}  ·  {record['confidence']:.0f}% OCR")
+            item.setData(Qt.ItemDataRole.UserRole, record["id"])
+            item.setToolTip(f"{record['source']}\n{record['text']}")
+            self.history.addItem(item)
+            if record["id"] == selected:
+                self.history.setCurrentItem(item)
+        total = self.library.count()
+        self.library_count.setText(str(total))
+        self.empty_history.setVisible(not rows)
+        self.empty_history.setText("No matching scans." if self.search.text() else "Scans save here automatically.\nYour original images stay intact.")
+        self.export_csv_button.setEnabled(total > 0)
+
+    def show_scan(self, scan_id):
+        if not self.save_changes():
+            return
+        try:
+            record = self.library.get(scan_id)
+            details = self.library.details(scan_id)
+            directory = self.library.directory(scan_id)
+            original = load_image(directory / "original.png")
+            annotated = load_image(directory / "annotated.png")
+            crop = load_image(directory / "crop.png")
+            processed = load_image(directory / "ocr-input.png")
+        except (OSError, ValueError, KeyError) as error:
+            self.problem(f"Cannot load this inspection: {error}")
+            return
+        self.current_id, self.source_image, self.source_name = scan_id, original, record["source"]
+        self.inspection_view.set_image(annotated)
+        self.original_view.set_image(original)
+        self.crop_view.set_image(crop)
+        self.processed_view.set_image(processed)
+        self.region_button.setChecked(False)
+        self.loading_record = True
+        self.part.setText(record["part"])
+        self.markings.setPlainText(record["text"])
+        self.notes.setPlainText(record["notes"])
+        self.loading_record = False
+        self.dirty = False
+        self.source_label.setText(f"{Path(record['source']).name}  ·  {original.shape[1]} × {original.shape[0]}")
+        self.result_status.setText(f"{record['method']}\nOCR confidence {record['confidence']:.0f}% · {record['elapsed']:.1f}s")
+        candidates = details.get("candidates", [])
+        self.candidates.setText(f"{len(candidates)} alternate reading(s) · confirm against the crop"
+                                if candidates else "No part number found. Enter it manually.")
+        self.candidates.setToolTip(", ".join(candidates))
+        self.alternatives.blockSignals(True)
+        self.alternatives.clear()
+        self.alternatives.addItem("Choose an alternate reading…", "")
+        for candidate in details.get("candidates", []):
+            self.alternatives.addItem(candidate, candidate)
+        self.alternatives.blockSignals(False)
+        self.crop_status.setText(f"{crop.shape[1]} × {crop.shape[0]} · rotated {details.get('rotation', 0)}° for OCR")
+        self.save_state.setText("Saved locally · edits save automatically")
+        self.tabs.setCurrentIndex(0)
+        self.update_actions()
+
+    def choose_alternative(self, index):
+        candidate = self.alternatives.itemData(index)
+        if candidate:
+            self.part.setText(candidate)
+
+    def mark_dirty(self):
+        if self.loading_record or self.current_id is None:
+            return
+        self.dirty = True
+        self.save_state.setText("Saving changes…")
+        self.autosave.start()
+        self.search_datasheet_button.setEnabled(bool(self.part.text().strip()) and not self.busy)
+
+    def save_changes(self):
+        if not self.dirty or self.current_id is None:
+            return True
+        self.autosave.stop()
+        try:
+            self.library.update(self.current_id, part=self.part.text().strip(), text=self.markings.toPlainText(), notes=self.notes.toPlainText())
+        except Exception as error:
+            LOGGER.exception("Could not save corrections")
+            self.save_state.setText("Changes have not been saved")
+            self.problem(f"Could not save corrections: {error}")
+            return False
+        self.dirty = False
+        self.save_state.setText("All changes saved locally")
+        self.refresh_history()
+        return True
+
+    def show_raw_reading(self):
+        if self.current_id:
+            details = self.library.details(self.current_id)
+            QMessageBox.information(self, "Original OCR reading", details.get("raw_text", "") or "No readable text detected.")
+
+    def search_datasheet(self):
+        if self.part.text().strip() and self.save_changes():
+            url = "https://duckduckgo.com/?" + urlencode({"q": self.part.text().strip() + " datasheet"})
+            QDesktopServices.openUrl(QUrl(url))
+
+    def export_scan(self):
+        if self.current_id and self.save_changes():
+            destination = QFileDialog.getExistingDirectory(self, "Export inspection to folder")
+            if destination:
+                try:
+                    exported = self.library.export(self.current_id, Path(destination))
+                    self.statusBar().showMessage(f"Exported inspection to {exported}")
+                except OSError as error:
+                    self.problem(f"Could not export inspection: {error}")
+
+    def export_csv(self):
+        if not self.save_changes():
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export scan library", "microscope-scans.csv", "CSV (*.csv)")
+        if path:
+            try:
+                self.library.export_csv(Path(path))
+                self.statusBar().showMessage(f"Library exported to {path}")
+            except OSError as error:
+                self.problem(f"Could not export CSV: {error}")
+
+    def toggle_region(self, enabled):
+        if enabled:
+            if self.tabs.currentIndex() == 2:
+                self.capture_frame()
+                self.region_button.blockSignals(True)
+                self.region_button.setChecked(True)
+                self.region_button.blockSignals(False)
+            self.tabs.setCurrentIndex(0)
+            # Selection coordinates refer to the untouched source, not overlays.
+            if self.source_image is not None:
+                self.inspection_view.set_image(self.source_image)
+        self.inspection_view.set_selection_mode(enabled)
+        if enabled:
+            self.statusBar().showMessage("Drag a box around the marking, then press F5. The selected region bypasses automatic detection.")
+
+    def clear_region(self):
+        self.inspection_view.clear_region()
+        self.region_button.setChecked(False)
+
+    def region_changed(self, region):
+        self.clear_region_button.setEnabled(region is not None and not self.busy)
+        if region:
+            self.statusBar().showMessage(f"Selected region: {region[2] - region[0]} × {region[3] - region[1]} · F5 to read")
+
+    def toggle_camera(self):
+        if self.camera is not None and self.camera.isRunning():
+            self.camera.requestInterruption()
+            self.camera_button.setEnabled(False)
+            self.camera_button.setText("Disconnecting…")
+            return
+        source_text = self.preferences["camera_source"].strip()
+        source = int(source_text) if source_text.isdigit() else source_text
+        width, height = (int(value.strip()) for value in self.preferences["resolution"].split("×"))
+        self.camera = CameraWorker(source, width, height, self)
+        self.camera.frame_ready.connect(self.receive_frame)
+        self.camera.status.connect(self.camera_connected)
+        self.camera.failed.connect(self.camera_failed)
+        self.camera.finished.connect(self.camera_stopped)
+        self.camera_button.setText("Connecting…")
+        self.camera_button.setEnabled(False)
+        self.camera.start()
+        self.tabs.setCurrentIndex(2)
+
+    def camera_connected(self, text):
+        self.camera_badge.setText("CAMERA LIVE")
+        self.camera_button.setText("Disconnect microscope")
+        self.camera_button.setEnabled(True)
+        self.camera_description.setText(f"Device {self.preferences['camera_source']} · Space captures a still frame")
+        self.statusBar().showMessage(text)
+
+    def receive_frame(self, frame):
+        if self.closing:
+            return
+        self.latest_frame = frame
+        self.live_view.set_image(frame, reset=False)
+        self.camera_badge.setText(f"LIVE · {frame.shape[1]} × {frame.shape[0]}")
+        self.update_actions()
+
+    def camera_failed(self, message):
+        LOGGER.error("Camera: %s", message)
+        if not self.closing:
+            self.problem(message)
+
+    def camera_stopped(self):
+        self.latest_frame = None
+        self.camera_badge.setText("CAMERA OFF")
+        self.camera_button.setText("Connect microscope")
+        self.camera_button.setEnabled(True)
+        self.live_view.clear_image()
+        self.update_actions()
+
+    def capture_frame(self):
+        if self.latest_frame is None or self.busy or not self.save_changes():
+            return
+        name = f"Camera {self.preferences['camera_source']} · {datetime.now().astimezone():%Y-%m-%d %H-%M-%S}"
+        self.set_source(self.latest_frame.copy(), name)
+
+    def open_settings(self):
+        if self.busy:
+            self.statusBar().showMessage("Finish or cancel the current scan before changing settings.")
+            return
+        dialog = SettingsDialog(self.preferences, self.library.root, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            values = dialog.values()
+            if values["model_mode"] == "Custom trained YOLO" and not Path(values["model_path"]).is_file():
+                self.problem("Choose an existing segmentation model file before saving.")
+                return
+            try:
+                temporary = self.settings_path.with_suffix(".tmp")
+                temporary.write_text(json.dumps(values, indent=2) + "\n", encoding="utf-8")
+                temporary.replace(self.settings_path)
+            except OSError as error:
+                self.problem(f"Could not save settings: {error}")
+                return
+            self.preferences = values
+            self.statusBar().showMessage("Settings saved. Reconnect the camera to apply device or resolution changes.")
+
+    def quick_start(self):
+        QMessageBox.information(self, "Your inspection workflow",
+            "1. Open a photo (Ctrl+O) or connect your microscope.\n"
+            "2. Focus the marking and capture a frame (Space).\n"
+            "3. Analyze (F5). If needed, select a region (R) first.\n"
+            "4. Review the crop, correct markings and confirm the part number.\n"
+            "5. Add notes, search for a datasheet, or export the inspection.\n\n"
+            "Scans and edits save locally. Select an earlier inspection in the library to return to it.\n"
+            "Drop multiple images or use File → Analyze folder for a batch.\n\n"
+            "Scroll to zoom; drag to pan. Escape cancels analysis.")
+
+    def problem(self, message):
+        self.statusBar().showMessage(message)
+        QMessageBox.warning(self, "Microscope OCR", message)
+
+    def dragEnterEvent(self, event):
+        if not self.busy and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        self.import_images([path for path in paths if Path(path).suffix.lower() in IMAGE_EXTENSIONS])
+
+    def closeEvent(self, event):
+        if not self.save_changes():
+            event.ignore()
+            return
+        self.closing = True
+        self.batch.clear()
+        self.worker.stop()
+        if self.camera is not None:
+            self.camera.requestInterruption()
+        active = self.worker.isRunning() or (self.camera is not None and self.camera.isRunning())
+        if active:
+            self.statusBar().showMessage("Closing safely after the current processing step…")
+            event.ignore()
+            QTimer.singleShot(150, self.close)
+            return
+        self.window_settings.setValue("geometry", self.saveGeometry())
+        self.window_settings.setValue("splitter", self.splitter.saveState())
+        event.accept()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Microscope OCR desktop workspace")
+    parser.add_argument("--data-dir", type=Path, default=default_data_directory(), help="Local library and settings directory")
+    parser.add_argument("--image", type=Path, help="Open an image at startup")
+    args = parser.parse_args(argv)
+    args.data_dir.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(args.data_dir / "app.log", maxBytes=1_000_000, backupCount=2)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    LOGGER.addHandler(handler)
+    LOGGER.setLevel(logging.INFO)
+    app = create_application(sys.argv[:1])
+    try:
+        window = MainWindow(args.data_dir)
+    except Exception as error:
+        LOGGER.exception("Application startup failed")
+        QMessageBox.critical(None, "Cannot open workspace", str(error))
+        return 1
+    window.show()
+    if args.image:
+        QTimer.singleShot(0, lambda: window.load_source(args.image))
+    return app.exec()

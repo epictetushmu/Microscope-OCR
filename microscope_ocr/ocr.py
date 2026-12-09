@@ -1,0 +1,108 @@
+"""Orientation-aware OCR for light markings on dark component packages."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+import os
+import re
+import shutil
+from typing import Callable
+
+import cv2
+import numpy as np
+
+
+@dataclass
+class OCRReading:
+    text: str
+    confidence: float
+    rotation: int
+    variant: str
+    processed: np.ndarray
+    candidates: list[str]
+
+
+def part_candidates(text: str) -> list[str]:
+    """Suggestions from markings, not verified component identifications."""
+    candidates = []
+    for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9./-]{2,}", text):
+        token = token.strip("./-").upper()
+        if len(token) >= 4 and any(c.isalpha() for c in token) and any(c.isdigit() for c in token):
+            if token not in candidates:
+                candidates.append(token)
+    return candidates
+
+
+def recognize_text(image: np.ndarray, *, cancelled: Callable[[], bool] = lambda: False,
+                   progress: Callable[[str], None] = lambda message: None) -> OCRReading:
+    if not shutil.which("tesseract"):
+        raise RuntimeError("Tesseract is missing. Install tesseract-ocr and restart the app.")
+    import pytesseract
+
+    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image.copy()
+    scale = min(3.0, max(1.0, 240 / min(gray.shape)), 1600 / max(gray.shape))
+    gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    # Tesseract works best with dark glyphs on a light background. Invert before
+    # padding so that the added border agrees with a black package's background.
+    if np.median(gray) < 128:
+        gray = cv2.bitwise_not(gray)
+    contrast = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    threshold = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+    variants = [("Grayscale", gray), ("Contrast", contrast), ("Threshold", threshold)]
+    readings = []
+    for turns in range(4):
+        progress(f"Reading markings · orientation {turns + 1}/4")
+        for name, pixels, psm in [(f"{name} · PSM {psm}", pixels, psm)
+                                  for name, pixels in variants for psm in (6, 11)]:
+            if cancelled():
+                raise InterruptedError("Scan cancelled")
+            processed = np.ascontiguousarray(np.rot90(pixels, turns))
+            processed = cv2.copyMakeBorder(processed, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+            data = pytesseract.image_to_data(processed, config=f"--psm {psm} --dpi 300",
+                                             output_type=pytesseract.Output.DICT, timeout=15)
+            words = []
+            lines = {}
+            for i, word in enumerate(data["text"]):
+                word = word.strip()
+                confidence = float(data["conf"][i])
+                characters = sum(c.isalnum() for c in word)
+                if characters < 2 or confidence < 0:
+                    continue
+                words.append((confidence, characters, word))
+                key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+                lines.setdefault(key, []).append(word)
+            count = sum(length for _, length, _ in words)
+            confidence = sum(conf * length for conf, length, _ in words) / max(1, count)
+            # Reward complete mixed letter/digit markings, rather than a single
+            # confident speck or many short fragments from a sideways reading.
+            part_words = [(conf, length) for conf, length, word in words if part_candidates(word)]
+            score = (0.6 * confidence * min(1, count / 6)
+                     + sum(conf * min(length, 16) for conf, length in part_words) / 20
+                     + sum(min(length, 16) for _, length in part_words))
+            text = "\n".join(" ".join(line) for line in lines.values())
+            reading = OCRReading(text, round(confidence, 1), turns * 90, name, processed, part_candidates(text))
+            readings.append((score, reading))
+    def rank(candidate):
+        score, reading = candidate
+        # Agreement across preprocessing variants is useful when engraved part
+        # numbers have lower OCR confidence than upside-down nonsense.
+        if reading.candidates:
+            for _, other in readings:
+                if other is reading or other.rotation != reading.rotation:
+                    continue
+                if any(SequenceMatcher(None, token, alternative).ratio() >= 0.8
+                       for token in reading.candidates for alternative in other.candidates):
+                    score += 12
+        return score
+    ordered = sorted(readings, key=rank, reverse=True)
+    best = ordered[0][1]
+    alternatives = list(best.candidates)
+    for _, reading in ordered[1:]:
+        if reading.rotation == best.rotation:
+            for token in reading.candidates:
+                if token not in alternatives:
+                    alternatives.append(token)
+    best.candidates = alternatives[:8]
+    return best

@@ -1,0 +1,10 @@
+ultralytics==8.4.62
+opencv-python>=4.8
+numpy>=1.24
+Pillow>=10
+pillow-avif-plugin>=1.4
+matplotlib>=3.7
+pytesseract>=0.3.13
+requests>=2.31
+beautifulsoup4>=4.12
+PyQt6>=6.6,<7
