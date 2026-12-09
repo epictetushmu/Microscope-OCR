@@ -28,6 +28,11 @@ class ScanLibrary:
                 method TEXT NOT NULL, confidence REAL NOT NULL, elapsed REAL NOT NULL
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS scans_created ON scans(created DESC)")
+            db.execute("""CREATE TABLE IF NOT EXISTS datasheets (
+                scan_id TEXT NOT NULL, part TEXT NOT NULL COLLATE NOCASE,
+                filename TEXT NOT NULL, url TEXT NOT NULL, saved TEXT NOT NULL,
+                PRIMARY KEY (scan_id, part)
+            )""")
 
     @contextmanager
     def connect(self):
@@ -106,7 +111,34 @@ class ScanLibrary:
     def details(self, scan_id: str) -> dict:
         data = json.loads((self.directory(scan_id) / "results.json").read_text(encoding="utf-8"))
         data.update(self.get(scan_id))  # SQLite holds the latest human corrections.
+        with self.connect() as db:
+            data["datasheets"] = [dict(row) for row in db.execute(
+                "SELECT part,filename,url,saved FROM datasheets WHERE scan_id=? ORDER BY saved", (scan_id,)).fetchall()]
         return data
+
+    def attach_datasheet(self, scan_id, part, path, url):
+        self.get(scan_id)
+        from .datasheets import valid_pdf
+
+        path = Path(path).resolve()
+        expected = (self.root / "datasheets").resolve()
+        if path.parent != expected or not valid_pdf(path):
+            raise ValueError("The datasheet must be a downloaded PDF in this library")
+        with self.connect() as db:
+            db.execute("""INSERT OR REPLACE INTO datasheets (scan_id,part,filename,url,saved)
+                VALUES (?,?,?,?,?)""", (scan_id, part.strip(), path.name, url, datetime.now(timezone.utc).isoformat()))
+
+    def datasheet(self, scan_id, part):
+        from .datasheets import valid_pdf
+        with self.connect() as db:
+            row = db.execute("SELECT filename,url FROM datasheets WHERE scan_id=? AND part=? COLLATE NOCASE",
+                             (scan_id, part.strip())).fetchone()
+        if row is None:
+            return None
+        path = self.root / "datasheets" / row["filename"]
+        if path.parent.resolve() != (self.root / "datasheets").resolve():
+            return None
+        return dict(path=path, url=row["url"]) if valid_pdf(path) else None
 
     def export(self, scan_id: str, destination: Path) -> Path:
         data = self.details(scan_id)
@@ -115,6 +147,15 @@ class ScanLibrary:
         if target.exists():
             target = Path(destination) / f"{slug}-{scan_id[:8]}-{uuid.uuid4().hex[:6]}"
         shutil.copytree(self.directory(scan_id), target)
+        for sheet in data["datasheets"]:
+            source = self.root / "datasheets" / sheet["filename"]
+            if source.parent.resolve() != (self.root / "datasheets").resolve() or not source.is_file():
+                sheet["available"] = False
+                continue
+            (target / "datasheets").mkdir(exist_ok=True)
+            shutil.copyfile(source, target / "datasheets" / source.name)
+            sheet["file"] = f"datasheets/{source.name}"
+            sheet["available"] = True
         (target / "results.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         return target
 

@@ -7,6 +7,7 @@ import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 import sys
 import os
+from microscope_ocr.processing import color_mask
 
 class ScrollableFrame(tk.Frame):
     """A scrollable frame class that can automatically create scrollbars when content exceeds the frame size"""
@@ -223,41 +224,10 @@ class ImageHistogramViewer:
         mode = self.detect_mode.get()
         preview_style = self.preview_mode.get()
         
-        # Create a copy of the original image
-        result_img = np.copy(self.cv_image)
-        
-        # Convert to RGB for easier processing
-        rgb_img = cv2.cvtColor(self.cv_image, cv2.COLOR_BGR2RGB)
-        
-        # Create masks based on selected mode
-        dark_mask = np.zeros(self.cv_image.shape[:2], dtype=np.uint8)
-        gray_mask = np.zeros(self.cv_image.shape[:2], dtype=np.uint8)
-        
-        # Process the image to find black regions
-        if mode in ["both", "black"]:
-            # Black is when all channels are below darkness threshold
-            dark_pixels = (rgb_img[:,:,0] < darkness) & (rgb_img[:,:,1] < darkness) & (rgb_img[:,:,2] < darkness)
-            dark_mask[dark_pixels] = 255
-            
-        # Process the image to find gray regions
-        if mode in ["both", "gray"]:
-            # Calculate max difference between channels for each pixel
-            r, g, b = rgb_img[:,:,0], rgb_img[:,:,1], rgb_img[:,:,2]
-            max_diff = np.maximum(np.maximum(np.abs(r-g), np.abs(r-b)), np.abs(g-b))
-            
-            # Gray is when channels are similar (max difference < similarity threshold)
-            # but not completely dark (at least one channel > darkness to avoid overlap)
-            gray_pixels = (max_diff < similarity) & ~((r < darkness) & (g < darkness) & (b < darkness))
-            gray_mask[gray_pixels] = 255
-        
-        # Combine masks based on mode
-        final_mask = np.zeros(self.cv_image.shape[:2], dtype=np.uint8)
-        if mode == "both":
-            final_mask = cv2.bitwise_or(dark_mask, gray_mask)
-        elif mode == "black":
-            final_mask = dark_mask
-        else:  # gray
-            final_mask = gray_mask
+        # Reuse the desktop's signed-channel mask; this older tool keeps its
+        # unrestricted gray brightness range for compatibility with its UI.
+        final_mask = color_mask(self.cv_image, darkness=darkness, similarity=similarity,
+                                gray_ceiling=255, mode=mode)
         
         # Apply mask to original image to highlight regions
         detected_image = np.copy(self.cv_image)

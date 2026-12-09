@@ -12,6 +12,8 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from .processing import prepare_gray
+
 
 @dataclass
 class OCRReading:
@@ -34,33 +36,36 @@ def part_candidates(text: str) -> list[str]:
     return candidates
 
 
-def recognize_text(image: np.ndarray, *, cancelled: Callable[[], bool] = lambda: False,
+def recognize_text(image: np.ndarray, *, settings: dict | None = None,
+                   cancelled: Callable[[], bool] = lambda: False,
                    progress: Callable[[str], None] = lambda message: None) -> OCRReading:
     if not shutil.which("tesseract"):
         raise RuntimeError("Tesseract is missing. Install tesseract-ocr and restart the app.")
     import pytesseract
 
     os.environ.setdefault("OMP_THREAD_LIMIT", "1")
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image.copy()
+    settings = settings or {}
+    gray = prepare_gray(image, settings)
     scale = min(3.0, max(1.0, 240 / min(gray.shape)), 1600 / max(gray.shape))
     gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    # Tesseract works best with dark glyphs on a light background. Invert before
-    # padding so that the added border agrees with a black package's background.
-    if np.median(gray) < 128:
-        gray = cv2.bitwise_not(gray)
     contrast = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
     threshold = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
     variants = [("Grayscale", gray), ("Contrast", contrast), ("Threshold", threshold)]
+    if settings.get("adaptive_threshold", False):
+        variants.append(("Adaptive threshold", cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 9)))
+    whitelist = " -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-./" if settings.get("uppercase_only") else ""
     readings = []
-    for turns in range(4):
-        progress(f"Reading markings · orientation {turns + 1}/4")
+    rotations = range(4) if settings.get("auto_rotate", True) else range(1)
+    for turns in rotations:
+        progress(f"Reading markings · orientation {turns + 1}/{len(rotations)}")
         for name, pixels, psm in [(f"{name} · PSM {psm}", pixels, psm)
                                   for name, pixels in variants for psm in (6, 11)]:
             if cancelled():
                 raise InterruptedError("Scan cancelled")
             processed = np.ascontiguousarray(np.rot90(pixels, turns))
             processed = cv2.copyMakeBorder(processed, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
-            data = pytesseract.image_to_data(processed, config=f"--psm {psm} --dpi 300",
+            data = pytesseract.image_to_data(processed, config=f"--psm {psm} --dpi 300{whitelist}",
                                              output_type=pytesseract.Output.DICT, timeout=15)
             words = []
             lines = {}

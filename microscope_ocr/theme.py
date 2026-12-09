@@ -3,6 +3,8 @@ QMainWindow, QDialog { background: #141b25; color: #e5ecf5; }
 QWidget { font-family: 'DejaVu Sans', 'Segoe UI', sans-serif; font-size: 12px; color: #e5ecf5; }
 QFrame#sidebar { background: #10161f; border-right: 1px solid #293445; }
 QFrame#inspector { background: #18212d; border-left: 1px solid #293445; }
+QWidget#processingControls { background: #18212d; }
+QScrollArea { background: #18212d; border: 1px solid #293445; }
 QLabel#appTitle { font-size: 21px; font-weight: 700; }
 QLabel#sectionTitle { font-size: 16px; font-weight: 600; }
 QLabel#eyebrow { color: #8d9cb2; font-size: 10px; font-weight: 600; letter-spacing: 1px; }
@@ -35,6 +37,11 @@ QToolTip { color: #eaf5ef; background: #263c37; border: 1px solid #5a8b79; paddi
 QScrollBar:vertical { background: #17212f; width: 8px; }
 QScrollBar::handle:vertical { background: #43536b; border-radius: 4px; min-height: 20px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar:horizontal { background: #17212f; height: 8px; }
+QScrollBar::handle:horizontal { background: #43536b; border-radius: 4px; min-width: 20px; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QSlider::groove:horizontal { background: #35475b; height: 5px; border-radius: 2px; }
+QSlider::handle:horizontal { background: #71e6bf; width: 13px; margin: -4px 0; border-radius: 6px; }
 QMenu { background: #1e2b3b; border: 1px solid #3d5069; }
 QMenuBar { background: #10161f; color: #b6c4d7; }
 QMenuBar::item { padding: 5px 12px; background: transparent; }

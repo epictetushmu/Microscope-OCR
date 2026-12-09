@@ -13,10 +13,12 @@ from PyQt6.QtWidgets import (
     QFileDialog, QFormLayout, QGraphicsScene, QGraphicsView, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
+from .processing import PROCESSING_DEFAULTS
 
 DEFAULT_SETTINGS = dict(camera_source="0", resolution="1280 × 720", auto_crop=True,
+                        auto_analyze_capture=False,
                         model_mode="FastSAM", model_path="", confidence=0.4,
-                        image_size=640, device="auto")
+                        image_size=640, device="auto", **PROCESSING_DEFAULTS)
 
 
 class ImageView(QGraphicsView):
@@ -150,6 +152,7 @@ def camera_sources():
 class SettingsDialog(QDialog):
     def __init__(self, values, library_path, parent=None):
         super().__init__(parent)
+        self.original_values = dict(values)
         self.setWindowTitle("Workspace settings")
         self.setMinimumWidth(580)
         layout = QVBoxLayout(self)
@@ -228,7 +231,7 @@ class SettingsDialog(QDialog):
     def values(self):
         text = self.camera.currentText()
         source = self.camera.currentData() if text == self.camera.itemText(self.camera.currentIndex()) else text
-        return dict(camera_source=source or "0", resolution=self.resolution.currentText(),
-                    auto_crop=self.auto_crop.isChecked(), model_mode=self.mode.currentText(),
-                    model_path=self.model.text().strip(), confidence=self.confidence.value(),
-                    image_size=int(self.image_size.currentText()), device=self.device.currentData())
+        return {**self.original_values, "camera_source": source or "0", "resolution": self.resolution.currentText(),
+                "auto_crop": self.auto_crop.isChecked(), "model_mode": self.mode.currentText(),
+                "model_path": self.model.text().strip(), "confidence": self.confidence.value(),
+                "image_size": int(self.image_size.currentText()), "device": self.device.currentData()}

@@ -234,13 +234,15 @@ class ChipDetector:
 
 def annotate(image: np.ndarray, chips: list[Chip]) -> np.ndarray:
     annotated = image.copy()
+    thickness = max(3, round(max(image.shape[:2]) / 300))
     for i, chip in enumerate(chips, 1):
         selected = chip.mask > 0
         annotated[selected] = (annotated[selected] * 0.7 + np.array([50, 210, 80]) * 0.3).astype(np.uint8)
-        cv2.polylines(annotated, [np.int32(chip.outer_quad)], True, (255, 130, 0), 2)
-        cv2.polylines(annotated, [np.int32(chip.body_quad)], True, (0, 0, 255), 2)
+        cv2.polylines(annotated, [np.int32(chip.outer_quad)], True, (255, 130, 0), thickness)
+        cv2.polylines(annotated, [np.int32(chip.body_quad)], True, (0, 0, 255), thickness)
         x, y = np.int32(chip.outer_quad.min(axis=0))
-        cv2.putText(annotated, f"{i}: mask {chip.confidence:.2f}", (max(0, x), max(18, y - 5)),
+        label = f"{i}: mask {chip.confidence:.2f}" if chip.confidence > 0 else f"{i}: color mask"
+        cv2.putText(annotated, label, (max(0, x), max(18, y - 5)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
     return annotated
 

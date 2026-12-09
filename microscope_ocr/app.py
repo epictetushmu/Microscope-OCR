@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import shutil
 import sys
-from urllib.parse import urlencode
 
 import cv2
 from PyQt6.QtCore import QLibraryInfo, QSettings, QSize, Qt, QTimer, QUrl
@@ -26,9 +25,11 @@ from PyQt6.QtWidgets import (
 
 from chip_pipeline import IMAGE_EXTENSIONS, ROOT, load_image
 from .storage import ScanLibrary
+from .datasheets import search_url
+from .image_tools import ImageToolsDialog
 from .theme import STYLE
 from .widgets import DEFAULT_SETTINGS, ImageView, SettingsDialog
-from .workers import AnalysisWorker, CameraWorker
+from .workers import AnalysisWorker, CameraWorker, DatasheetWorker
 
 LOGGER = logging.getLogger("microscope_ocr")
 
@@ -79,7 +80,12 @@ class MainWindow(QMainWindow):
         self.latest_frame = None
         self.current_id = None
         self.camera = None
+        self.datasheet_worker = None
+        self.saved_pdf = None
+        self.pdf_key = None
         self.busy = False
+        self.detection_preview = None
+        self.job_kind = None
         self.loading_record = False
         self.dirty = False
         self.batch = deque()
@@ -107,6 +113,9 @@ class MainWindow(QMainWindow):
         self.worker.completed.connect(self.analysis_finished)
         self.worker.failed.connect(self.analysis_failed)
         self.worker.cancelled.connect(self.analysis_cancelled)
+        self.worker.detection_ready.connect(self.show_detection_preview)
+        self.worker.detection_finished.connect(self.detection_finished)
+        self.worker.detection_missing.connect(self.no_chip_found)
         self.worker.start()
         QApplication.instance().focusChanged.connect(self.focus_changed)
         self.refresh_history()
@@ -164,6 +173,19 @@ class MainWindow(QMainWindow):
         self.capture_button = QPushButton("Capture frame  ·  Space")
         self.capture_button.clicked.connect(self.capture_frame)
         left.addWidget(self.capture_button)
+        self.capture_auto_button = QPushButton()
+        self.capture_auto_button.setCheckable(True)
+        self.capture_auto_button.setToolTip("AUTO: show the chip box, then read text. MANUAL: show the box and pause before OCR; F5 reads it.")
+        self.capture_auto_button.toggled.connect(self.toggle_capture_auto)
+        left.addWidget(self.capture_auto_button)
+        self.detection_button = QPushButton()
+        self.detection_button.setCheckable(True)
+        self.detection_button.setToolTip("ON: locate and crop a chip. OFF: read the full frame. A drawn region always takes priority.")
+        self.detection_button.toggled.connect(self.toggle_detection)
+        left.addWidget(self.detection_button)
+        self.capture_hint = heading("", "muted")
+        self.capture_hint.setWordWrap(True)
+        left.addWidget(self.capture_hint)
         self.camera_description = heading("USB cameras are configured in Settings.", "muted")
         self.camera_description.setWordWrap(True)
         left.addWidget(self.camera_description)
@@ -208,6 +230,9 @@ class MainWindow(QMainWindow):
         self.clear_region_button = QPushButton("Clear region")
         self.clear_region_button.clicked.connect(self.clear_region)
         view_tools.addWidget(self.clear_region_button)
+        self.image_tools_button = QPushButton("Adjust image / mask…")
+        self.image_tools_button.clicked.connect(self.open_image_tools)
+        view_tools.addWidget(self.image_tools_button)
         view_tools.addStretch()
         fit = QPushButton("Fit")
         fit.clicked.connect(lambda: self.active_view().fit_image())
@@ -304,9 +329,22 @@ class MainWindow(QMainWindow):
         self.export_button.clicked.connect(self.export_scan)
         save_row.addWidget(self.export_button)
         right.addLayout(save_row)
-        self.search_datasheet_button = QPushButton("Search datasheet ↗")
+        datasheet_row = QHBoxLayout()
+        self.search_datasheet_button = QPushButton("Find PDF")
+        self.search_datasheet_button.setToolTip("Search AllDataSheet and download the PDF; open its matching page if a browser check is required")
         self.search_datasheet_button.clicked.connect(self.search_datasheet)
-        right.addWidget(self.search_datasheet_button)
+        datasheet_row.addWidget(self.search_datasheet_button)
+        self.open_pdf_button = QPushButton("Open PDF")
+        self.open_pdf_button.clicked.connect(self.open_saved_pdf)
+        datasheet_row.addWidget(self.open_pdf_button)
+        right.addLayout(datasheet_row)
+        self.alldatasheet_button = QPushButton("Open AllDataSheet directly ↗")
+        self.alldatasheet_button.setStyleSheet("QPushButton { background: transparent; border: none; color: #86e5c4; padding: 3px; text-align: left; } QPushButton:disabled { color: #65758c; }")
+        self.alldatasheet_button.clicked.connect(self.open_alldatasheet)
+        right.addWidget(self.alldatasheet_button)
+        self.datasheet_status = heading("Source: AllDataSheet · review the part number first.", "muted")
+        self.datasheet_status.setWordWrap(True)
+        right.addWidget(self.datasheet_status)
         note = heading("Confirm the marking against the component. OCR suggestions do not verify a part match.", "muted")
         note.setWordWrap(True)
         right.addWidget(note)
@@ -355,6 +393,10 @@ class MainWindow(QMainWindow):
         self.region_action.setShortcut(QKeySequence("R"))
         self.region_action.triggered.connect(lambda: self.region_button.toggle())
         inspect_menu.addAction(self.region_action)
+        self.image_tools_action = QAction("Image tools…", self)
+        self.image_tools_action.setShortcut(QKeySequence("Ctrl+I"))
+        self.image_tools_action.triggered.connect(self.open_image_tools)
+        inspect_menu.addAction(self.image_tools_action)
         action = QAction("Cancel analysis", self)
         action.setShortcut(QKeySequence("Escape"))
         action.triggered.connect(self.cancel_analysis)
@@ -368,12 +410,15 @@ class MainWindow(QMainWindow):
         return (self.inspection_view, self.original_view, self.live_view)[self.tabs.currentIndex()]
 
     def update_actions(self, *_):
+        self.sync_capture_controls()
         has_source = self.source_image is not None
         live = self.tabs.currentIndex() == 2
         can_analyze = self.latest_frame is not None if live else has_source
         self.analyze_button.setEnabled(can_analyze and not self.busy and bool(shutil.which("tesseract")))
         self.analyze_action.setEnabled(self.analyze_button.isEnabled())
         self.capture_button.setEnabled(self.latest_frame is not None and not self.busy)
+        self.capture_auto_button.setEnabled(not self.busy)
+        self.detection_button.setEnabled(not self.busy)
         editing = isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox))
         self.capture_action.setEnabled(self.capture_button.isEnabled() and not editing)
         self.open_button.setEnabled(not self.busy)
@@ -382,22 +427,66 @@ class MainWindow(QMainWindow):
         self.history.setEnabled(not self.busy)
         self.region_button.setEnabled((has_source or self.latest_frame is not None) and not self.busy)
         self.region_action.setEnabled(self.region_button.isEnabled() and not editing)
+        self.image_tools_button.setEnabled((has_source or self.latest_frame is not None) and not self.busy)
+        self.image_tools_action.setEnabled(self.image_tools_button.isEnabled())
         self.clear_region_button.setEnabled(self.inspection_view.region is not None and not self.busy)
+        if self.busy:
+            self.analyze_button.setText("Finding chip…" if self.job_kind == "preview" else "Processing…")
+        elif self.inspection_view.region is not None and not live:
+            self.analyze_button.setText("Read selection · F5")
+        elif self.preferences.get("auto_crop", True):
+            found = self.detection_preview is not None and self.detection_preview.mask is not None
+            self.analyze_button.setText("Read chip text · F5" if found else "Detect + read · F5")
+        else:
+            self.analyze_button.setText("Read full frame · F5")
         has_record = self.current_id is not None and not self.busy
         for widget in (self.part, self.markings, self.notes, self.save_button,
                        self.copy_button, self.raw_button, self.export_button, self.alternatives):
             widget.setEnabled(has_record)
-        self.search_datasheet_button.setEnabled(has_record and bool(self.part.text().strip()))
+        looking = self.datasheet_worker is not None and self.datasheet_worker.isRunning()
+        self.search_datasheet_button.setEnabled(has_record and bool(self.part.text().strip()) and not looking)
+        self.open_pdf_button.setEnabled(has_record and self.saved_pdf is not None)
+        self.alldatasheet_button.setEnabled(has_record and bool(self.part.text().strip()))
         self.export_csv_button.setEnabled(int(self.library_count.text() or "0") > 0)
 
     def focus_changed(self, *_):
         self.update_actions()
 
+    def sync_capture_controls(self):
+        auto = self.preferences.get("auto_analyze_capture", False)
+        detect = self.preferences.get("auto_crop", True)
+        for button, checked, text in (
+            (self.capture_auto_button, auto, f"After capture: {'AUTO' if auto else 'MANUAL'}"),
+            (self.detection_button, detect, f"Find chip: {'ON' if detect else 'OFF'}"),
+        ):
+            button.blockSignals(True)
+            button.setChecked(checked)
+            button.setText(text)
+            button.blockSignals(False)
+        self.capture_button.setText("Capture + analyze · Space" if auto else "Capture frame · Space")
+        selected = self.inspection_view.region is not None
+        step = "Read the selected region" if selected else "Find chip → crop → read text" if detect else "Read the full frame"
+        if detect and not auto:
+            self.capture_hint.setText("Capture → show chip box.\nPress F5 to read its text.")
+        else:
+            self.capture_hint.setText(f"{step}.\n" + ("Starts when you capture." if auto else "Capture first, then press F5."))
+
+    def toggle_capture_auto(self, enabled):
+        if self.save_preferences({"auto_analyze_capture": enabled}):
+            self.statusBar().showMessage("Capture shows the chip box, then reads its text" if enabled else "Capture shows the chip box and pauses; F5 reads its text")
+        else:
+            self.sync_capture_controls()
+
+    def toggle_detection(self, enabled):
+        if self.save_preferences({"auto_crop": enabled}):
+            self.statusBar().showMessage("Chip detection ON: locate and crop before OCR" if enabled else "Chip detection OFF: read the full image or your selected region")
+        else:
+            self.sync_capture_controls()
+
     def set_busy(self, busy):
         self.busy = busy
         self.progress.setVisible(busy)
         self.cancel_button.setVisible(busy)
-        self.analyze_button.setText("Analyzing…" if busy else "Analyze  ·  F5")
         self.update_actions()
 
     def open_images(self):
@@ -445,6 +534,7 @@ class MainWindow(QMainWindow):
         return True
 
     def set_source(self, image, name):
+        self.detection_preview = None
         self.source_image, self.source_name, self.current_id = image.copy(), name, None
         self.loading_record = True
         self.part.clear()
@@ -456,6 +546,8 @@ class MainWindow(QMainWindow):
         self.original_view.set_image(image)
         self.crop_view.clear_image()
         self.processed_view.clear_image()
+        self.crop_tabs.setCurrentIndex(0)
+        self.crop_status.setText("Chip preview appears as soon as detection finishes")
         self.region_button.setChecked(False)
         self.tabs.setCurrentIndex(0)
         self.source_label.setText(f"{Path(name).name}  ·  {image.shape[1]} × {image.shape[0]}")
@@ -466,6 +558,7 @@ class MainWindow(QMainWindow):
         self.alternatives.addItem("Choose an alternate reading…", "")
         self.alternatives.blockSignals(False)
         self.save_state.setText("This image will save when analyzed")
+        self.refresh_datasheet()
         self.statusBar().showMessage("Image ready · F5 to analyze, or R to select a marking region")
         self.update_actions()
 
@@ -475,11 +568,66 @@ class MainWindow(QMainWindow):
         if self.tabs.currentIndex() == 2:
             if self.latest_frame is None:
                 return
-            self.capture_frame()
+            if not self.capture_frame(run_auto=False):
+                return
         if self.source_image is None:
             return
+        self.job_kind = "analysis"
         self.set_busy(True)
         self.worker.submit(self.source_image, self.source_name, self.preferences, self.inspection_view.region)
+
+    def detect_captured_frame(self):
+        if self.busy or self.source_image is None:
+            return
+        self.job_kind = "preview"
+        self.result_status.setText("Finding the chip boundary…")
+        self.set_busy(True)
+        self.worker.submit(self.source_image, self.source_name, self.preferences, preview_only=True)
+
+    def show_detection_preview(self, preview):
+        if self.closing or not self.busy:
+            return
+        self.detection_preview = preview
+        # Publish this before Tesseract starts; keep the source and manual ROI.
+        self.inspection_view.set_image(preview.annotated, reset=False)
+        if preview.detection_requested and preview.mask is None:
+            self.crop_view.clear_image()
+        else:
+            self.crop_view.set_image(preview.crop)
+        self.crop_tabs.setCurrentIndex(0)
+        self.tabs.setCurrentIndex(0)
+        if preview.mask is not None:
+            self.crop_status.setText(f"CHIP FOUND · {preview.crop.shape[1]} × {preview.crop.shape[0]} · {preview.elapsed:.1f}s")
+            self.result_status.setText("Chip found · box shown\n" +
+                                       ("Paused before OCR" if self.job_kind == "preview" else "Reading the chip marking…"))
+        elif preview.detection_requested:
+            self.crop_status.setText("NO CHIP FOUND · select a region or adjust the mask")
+            self.result_status.setText("No chip boundary found · OCR paused")
+        elif "roi" in preview.metadata:
+            self.crop_status.setText("Selected region · reading this area")
+            self.result_status.setText("Reading your selected region…")
+        else:
+            self.crop_status.setText("Full frame · chip detection is OFF")
+            self.result_status.setText("Reading full frame · detection OFF")
+
+    def detection_finished(self):
+        self.set_busy(False)
+        preview = self.detection_preview
+        if preview is not None and preview.detection_requested and preview.mask is None:
+            self.no_chip_found()
+        else:
+            self.result_status.setText("Chip found · box shown\nPress F5 to read the marking")
+            self.save_state.setText("Detection preview · not saved until text is read")
+            self.statusBar().showMessage("Chip box is ready · adjust the mask or press F5 to read the marking")
+
+    def no_chip_found(self):
+        self.set_busy(False)
+        self.result_status.setText("NO CHIP FOUND\nDraw a region or adjust the mask to continue.")
+        self.save_state.setText("No new inspection saved")
+        self.statusBar().showMessage("No chip found. Select a region, adjust the mask, or switch Find chip OFF to read the full frame.")
+        if self.batch_active:
+            self.batch_failed += 1
+            QTimer.singleShot(100, self.next_batch)
 
     def report_progress(self, text):
         pending = f" · {len(self.batch)} queued" if self.batch else ""
@@ -497,6 +645,8 @@ class MainWindow(QMainWindow):
     def analysis_failed(self, message):
         LOGGER.error("Analysis failed: %s", message)
         self.set_busy(False)
+        self.result_status.setText("Reading failed · detected chip preview kept" if self.detection_preview is not None
+                                   and self.detection_preview.mask is not None else "Analysis failed")
         if self.batch_active:
             self.batch_failed += 1
             self.statusBar().showMessage(f"Skipped image: {message}")
@@ -508,6 +658,8 @@ class MainWindow(QMainWindow):
         self.batch.clear()
         self.batch_active = False
         self.set_busy(False)
+        if self.detection_preview is not None and self.detection_preview.mask is not None:
+            self.result_status.setText("Paused · chip box kept\nF5 starts reading again")
         self.statusBar().showMessage(f"Analysis cancelled · {self.batch_saved} earlier batch inspection(s) kept")
 
     def cancel_analysis(self):
@@ -515,6 +667,9 @@ class MainWindow(QMainWindow):
         if self.busy:
             self.worker.cancel()
             self.statusBar().showMessage("Cancelling after the current processing step…")
+        if self.datasheet_worker is not None and self.datasheet_worker.isRunning():
+            self.datasheet_worker.requestInterruption()
+            self.statusBar().showMessage("Cancelling datasheet lookup…")
 
     def next_batch(self):
         if self.busy or self.closing:
@@ -550,6 +705,7 @@ class MainWindow(QMainWindow):
     def show_scan(self, scan_id):
         if not self.save_changes():
             return
+        self.detection_preview = None
         try:
             record = self.library.get(scan_id)
             details = self.library.details(scan_id)
@@ -588,6 +744,7 @@ class MainWindow(QMainWindow):
         self.crop_status.setText(f"{crop.shape[1]} × {crop.shape[0]} · rotated {details.get('rotation', 0)}° for OCR")
         self.save_state.setText("Saved locally · edits save automatically")
         self.tabs.setCurrentIndex(0)
+        self.refresh_datasheet(force=True)
         self.update_actions()
 
     def choose_alternative(self, index):
@@ -601,7 +758,8 @@ class MainWindow(QMainWindow):
         self.dirty = True
         self.save_state.setText("Saving changes…")
         self.autosave.start()
-        self.search_datasheet_button.setEnabled(bool(self.part.text().strip()) and not self.busy)
+        self.refresh_datasheet()
+        self.update_actions()
 
     def save_changes(self):
         if not self.dirty or self.current_id is None:
@@ -625,9 +783,114 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Original OCR reading", details.get("raw_text", "") or "No readable text detected.")
 
     def search_datasheet(self):
+        if self.current_id is None or not self.part.text().strip() or not self.save_changes():
+            return
+        if self.datasheet_worker is not None and self.datasheet_worker.isRunning():
+            return
+        self.refresh_datasheet(force=True)
+        if self.saved_pdf is not None:
+            self.open_saved_pdf()
+            return
+        self.datasheet_worker = DatasheetWorker(self.library, self.current_id, self.part.text().strip(), self)
+        self.datasheet_worker.progress.connect(self.datasheet_progress)
+        self.datasheet_worker.completed.connect(self.datasheet_finished)
+        self.datasheet_worker.failed.connect(self.datasheet_failed)
+        self.datasheet_worker.finished.connect(self.datasheet_stopped)
+        self.search_datasheet_button.setText("Finding…")
+        self.datasheet_worker.start()
+        self.update_actions()
+
+    def refresh_datasheet(self, force=False):
+        key = (self.current_id, self.part.text().strip().upper())
+        if not force and key == self.pdf_key:
+            return
+        self.pdf_key = key
+        self.saved_pdf = self.library.datasheet(*key) if key[0] and key[1] else None
+        if self.saved_pdf:
+            self.datasheet_status.setText(f"PDF saved for {self.part.text().strip()}")
+            self.datasheet_status.setToolTip(self.saved_pdf["url"])
+        else:
+            self.datasheet_status.setText("Source: AllDataSheet · review the part number first.")
+            self.datasheet_status.setToolTip("")
+
+    def datasheet_progress(self, text):
+        if not self.closing:
+            self.statusBar().showMessage(text)
+            self.datasheet_status.setText(text)
+
+    def datasheet_finished(self, result):
+        if self.closing:
+            return
+        self.refresh_datasheet(force=True)
+        if result.path is not None:
+            self.statusBar().showMessage(f"Datasheet saved: {result.path.name} · verify the part and package")
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(result.path))):
+                self.statusBar().showMessage(f"PDF saved to {result.path}; no PDF viewer could be opened")
+        else:
+            self.datasheet_status.setText("AllDataSheet opened · complete any browser/download check there")
+            self.statusBar().showMessage(result.message)
+            QDesktopServices.openUrl(QUrl(result.fallback_url))
+
+    def datasheet_failed(self, message):
+        if self.closing:
+            return
+        LOGGER.error("Datasheet lookup: %s", message)
+        part = self.datasheet_worker.part
+        self.datasheet_status.setText("PDF could not be retrieved · AllDataSheet opened")
+        self.statusBar().showMessage(f"Datasheet lookup failed: {message}")
+        QDesktopServices.openUrl(QUrl(search_url(part)))
+
+    def datasheet_stopped(self):
+        self.search_datasheet_button.setText("Find PDF")
+        if self.datasheet_worker.was_cancelled and not self.closing:
+            self.datasheet_status.setText("Datasheet lookup cancelled")
+            self.statusBar().showMessage("Datasheet lookup cancelled")
+        self.update_actions()
+
+    def open_saved_pdf(self):
+        self.refresh_datasheet(force=True)
+        if self.saved_pdf:
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.saved_pdf["path"]))):
+                self.statusBar().showMessage(f"PDF saved to {self.saved_pdf['path']}; no PDF viewer could be opened")
+        self.update_actions()
+
+    def open_alldatasheet(self):
         if self.part.text().strip() and self.save_changes():
-            url = "https://duckduckgo.com/?" + urlencode({"q": self.part.text().strip() + " datasheet"})
-            QDesktopServices.openUrl(QUrl(url))
+            QDesktopServices.openUrl(QUrl(search_url(self.part.text())))
+
+    def open_image_tools(self):
+        if self.busy:
+            return
+        if self.tabs.currentIndex() == 2:
+            self.capture_frame(run_auto=False)
+        if self.source_image is None:
+            return
+        region = self.inspection_view.region
+        if region:
+            x0, y0, x1, y1 = region
+            preview_image = self.source_image[y0:y1, x0:x1]
+        else:
+            preview_image = self.source_image
+        dialog = ImageToolsDialog(preview_image, self.preferences, self, manual_region=region is not None)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            if self.save_preferences(dialog.values()):
+                if dialog.analyze_now:
+                    self.analyze()
+                else:
+                    self.statusBar().showMessage("Image/mask changes applied · press F5 when ready")
+
+    def save_preferences(self, values):
+        merged = {**self.preferences, **values}
+        try:
+            temporary = self.settings_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+            temporary.replace(self.settings_path)
+        except OSError as error:
+            self.problem(f"Could not save settings: {error}")
+            return False
+        self.preferences = merged
+        self.update_actions()
+        return True
 
     def export_scan(self):
         if self.current_id and self.save_changes():
@@ -653,7 +916,7 @@ class MainWindow(QMainWindow):
     def toggle_region(self, enabled):
         if enabled:
             if self.tabs.currentIndex() == 2:
-                self.capture_frame()
+                self.capture_frame(run_auto=False)
                 self.region_button.blockSignals(True)
                 self.region_button.setChecked(True)
                 self.region_button.blockSignals(False)
@@ -673,6 +936,7 @@ class MainWindow(QMainWindow):
         self.clear_region_button.setEnabled(region is not None and not self.busy)
         if region:
             self.statusBar().showMessage(f"Selected region: {region[2] - region[0]} × {region[3] - region[1]} · F5 to read")
+        self.update_actions()
 
     def toggle_camera(self):
         if self.camera is not None and self.camera.isRunning():
@@ -721,11 +985,16 @@ class MainWindow(QMainWindow):
         self.live_view.clear_image()
         self.update_actions()
 
-    def capture_frame(self):
+    def capture_frame(self, checked=False, *, run_auto=True):
         if self.latest_frame is None or self.busy or not self.save_changes():
-            return
+            return False
         name = f"Camera {self.preferences['camera_source']} · {datetime.now().astimezone():%Y-%m-%d %H-%M-%S}"
         self.set_source(self.latest_frame.copy(), name)
+        if run_auto and self.preferences.get("auto_analyze_capture", False):
+            self.analyze()
+        elif run_auto and self.preferences.get("auto_crop", True):
+            self.detect_captured_frame()
+        return True
 
     def open_settings(self):
         if self.busy:
@@ -737,15 +1006,8 @@ class MainWindow(QMainWindow):
             if values["model_mode"] == "Custom trained YOLO" and not Path(values["model_path"]).is_file():
                 self.problem("Choose an existing segmentation model file before saving.")
                 return
-            try:
-                temporary = self.settings_path.with_suffix(".tmp")
-                temporary.write_text(json.dumps(values, indent=2) + "\n", encoding="utf-8")
-                temporary.replace(self.settings_path)
-            except OSError as error:
-                self.problem(f"Could not save settings: {error}")
-                return
-            self.preferences = values
-            self.statusBar().showMessage("Settings saved. Reconnect the camera to apply device or resolution changes.")
+            if self.save_preferences(values):
+                self.statusBar().showMessage("Settings saved. Reconnect the camera to apply device or resolution changes.")
 
     def quick_start(self):
         QMessageBox.information(self, "Your inspection workflow",
@@ -753,7 +1015,11 @@ class MainWindow(QMainWindow):
             "2. Focus the marking and capture a frame (Space).\n"
             "3. Analyze (F5). If needed, select a region (R) first.\n"
             "4. Review the crop, correct markings and confirm the part number.\n"
-            "5. Add notes, search for a datasheet, or export the inspection.\n\n"
+            "5. Add notes, find a datasheet PDF, or export the inspection.\n"
+            "Image tools (Ctrl+I) provides histogram/mask and OCR filtering controls.\n"
+            "Capture shows the chip box first. AUTO continues OCR; MANUAL pauses until F5.\n"
+            "Find chip: ON crops a chip; OFF reads the full frame or drawn region.\n"
+            "Find PDF searches AllDataSheet and follows its document links.\n\n"
             "Scans and edits save locally. Select an earlier inspection in the library to return to it.\n"
             "Drop multiple images or use File → Analyze folder for a batch.\n\n"
             "Scroll to zoom; drag to pan. Escape cancels analysis.")
@@ -779,7 +1045,10 @@ class MainWindow(QMainWindow):
         self.worker.stop()
         if self.camera is not None:
             self.camera.requestInterruption()
-        active = self.worker.isRunning() or (self.camera is not None and self.camera.isRunning())
+        if self.datasheet_worker is not None:
+            self.datasheet_worker.requestInterruption()
+        active = (self.worker.isRunning() or (self.camera is not None and self.camera.isRunning())
+                  or (self.datasheet_worker is not None and self.datasheet_worker.isRunning()))
         if active:
             self.statusBar().showMessage("Closing safely after the current processing step…")
             event.ignore()

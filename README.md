@@ -28,14 +28,25 @@ it. On a fresh machine, follow Setup below first.
 1. **Open image** (`Ctrl+O`), drop a photo into the window, or **Connect microscope**.
    Choose the USB camera device and requested resolution in **Settings**.
 2. Focus the marking in the live feed. **Capture frame** (`Space`) freezes a still
-   for inspection; the live feed remains available in its own tab.
-3. **Analyze** (`F5`) locates a chip and reads its marking. Or **Select region**
+   for inspection; the live feed remains available in its own tab. The two visible
+   switches below the capture button control what happens next:
+
+   | Switch | Enabled | Disabled |
+   | --- | --- | --- |
+   | **After capture** | **AUTO**: show the detected box and crop, then read the marking. | **MANUAL**: show the box and crop, then pause before OCR; F5 reads the marking. |
+   | **Find chip** | **ON**: detect and crop a chip on capture, including in MANUAL mode. | **OFF**: read the full captured frame. A drawn region still takes priority. |
+
+3. **Detect + read** (`F5`) locates a chip and reads its marking. Or **Select region**
    (`R`), drag a box around a marking, then analyze that region directly. Disable
    automatic cropping in Settings for photographs that are already cropped.
 4. Review the straightened crop and the OCR input. Correct the editable markings,
    confirm the part number, and add notes. Original OCR is retained separately.
-5. **Search datasheet** opens your browser using the confirmed part field.
-   **Export inspection** saves the images and JSON; **Export library CSV** exports
+5. **Find PDF** downloads a datasheet for the reviewed part number and opens it in
+   your PDF viewer. **Open PDF** reopens the saved copy. If no PDF can be retrieved,
+   the app opens the matching AllDataSheet document page, or its part search if
+   no matching entry could be read. **Open AllDataSheet directly** opens the site
+   immediately without waiting for a PDF download.
+   **Export inspection** saves images, attached PDFs, and JSON; **Export library CSV** exports
    your notes and corrected readings for a spreadsheet.
 
 Every completed inspection saves automatically. Edits save after a short pause
@@ -46,8 +57,80 @@ cancels analysis. Single-letter camera/region shortcuts are disabled while typin
 
 Open multiple images or use **File → Analyze folder** to process a batch. Analysis
 and camera capture run outside the GUI thread. If automatic detection finds no
-boundary, the app explicitly labels the result as full-image OCR; select a region
-and rescan when needed. The strongest automatic candidate is analyzed per scan.
+boundary, the app pauses with **NO CHIP FOUND** before OCR and saves no inspection.
+Draw a region, adjust the mask, or switch **Find chip OFF** to read the full frame.
+The strongest automatic candidate is analyzed per scan.
+
+### Image tools: the earlier experiments, integrated
+
+Open **Adjust image / mask** (`Ctrl+I`) for the histogram and preprocessing controls that
+previously lived in separate Tkinter scripts:
+
+- **Chip mask** contains only detection and selection controls. Each bar has a
+  numeric value, labeled ends, and an explanation. The green overlay updates as
+  you drag; the black/white view shows included versus ignored pixels.
+- **Text image** contains brightness, contrast, noise removal, and text polarity.
+  These change the OCR input, not which pixels the chip mask selects. Choosing a
+  preview automatically shows the matching controls.
+- **Apply changes** keeps your adjustments for F5; **Apply + analyze now** saves
+  them and starts processing immediately. A selected region opens directly on
+  the text controls, with mask bars disabled because detection is bypassed.
+
+- **Segmentation + dark/gray refinement** is the default. A plausible color mask
+  can refine the neural package mask; it is rejected if it removes most of the
+  package. If segmentation finds no boundary, the color mask is tried. If neither
+  finds a chip, the desktop app pauses so you can select a region or adjust the mask.
+- **Segmentation only** keeps the neural mask; **Dark/gray mask only** locates a
+  likely package without loading a neural model.
+- Adjust the darkness threshold, neutral-gray channel difference, and gray
+  intensity ceiling against a live mask preview. The ceiling helps exclude white
+  backgrounds and bright leads. The histogram shows intensity statistics and peak.
+- Adjust the **Brightness** and **Contrast** bars, choose **median**, **mean**, or **bilateral** filtering, set a 3/5/7-pixel kernel,
+  and control light-on-dark inversion. Filtering is optional: blurring can erase
+  tiny markings.
+- Enable an **adaptive threshold** OCR variant or an **uppercase/digits** character
+  restriction. Turn off automatic rotation to read a crop in the shown orientation.
+
+Apply changes, then use F5 or **Apply + analyze now**. The original photograph is retained;
+each scan records the settings used. The shared dark/gray calculation also fixes
+unsigned channel-subtraction overflow in the earlier histogram tool.
+
+| Histogram and package mask | OCR filtering and polarity |
+| --- | --- |
+| [![Image tools showing adjustable dark and gray thresholds, histogram, and mask preview](docs/screenshots/14-image-tools-mask.png)](docs/screenshots/14-image-tools-mask.png) | [![Image tools showing a median filter, adaptive thresholding, and OCR preview](docs/screenshots/16-image-tools-ocr.png)](docs/screenshots/16-image-tools-ocr.png) |
+
+### Datasheets: PDF first, browser fallback
+
+**Find PDF** starts directly on **AllDataSheet**, ranks matching part entries, and
+follows the document's PDF/view/download links and embedded PDF.js file URL.
+It also follows a linked latest manufacturer document and can try exact-part
+manufacturer PDF routes if the site cannot serve the file. It downloads PDF bytes
+instead of saving HTML pages with a `.pdf` extension, records the source URL, and
+keeps a local cache. Redirects, request timeouts, a lookup time budget, and a 25 MB
+download limit keep failed requests bounded. A search challenge or inaccessible
+document is treated as unavailable; the app does not bypass access controls.
+
+If the lookup cannot retrieve a PDF, it opens the matching AllDataSheet document
+page directly. If the site's browser verification prevented reading any entries,
+it opens AllDataSheet's search for the entered part. There is no DuckDuckGo step.
+There is no API key or account requirement. **Escape** also cancels a running
+lookup. A saved PDF remains available offline, is linked to the part number that
+was searched, and is included when that inspection is exported. Changing the part
+field does not silently reuse the previous part's attachment.
+
+Check the document's manufacturer, family, and package. A downloadable candidate
+does not verify a part match, and the app does not silently remove package suffixes
+from the entered part number. In the example below, the user explicitly searched
+for the **SN74LS08** family; the photographed package is marked **SN74LS08N**.
+
+![Inspection with a downloaded manufacturer datasheet attached and Open PDF enabled](docs/screenshots/15-saved-datasheet.png)
+
+The legacy command-line entry point uses the same downloader:
+
+```bash
+.venv/bin/python datasheet-scraper.py LM358
+.venv/bin/python datasheet-scraper.py SN74LS08 --output outputs/datasheets
+```
 
 ### A visual tour
 
@@ -100,6 +183,7 @@ A3958SLB-<scan-id>/
 ├── crop.png
 ├── ocr-input.png
 ├── mask.png          # When automatic segmentation found a component
+├── datasheets/       # Downloaded PDFs, when attached to the inspection
 └── results.json
 ```
 
@@ -111,7 +195,8 @@ To regenerate the screenshots from the bundled samples:
 
 This uses a temporary library and does not open a camera or change your saved
 inspections. Tesseract and the app dependencies must be installed; model weights
-download on first use if needed.
+download on first use if needed. The PDF example queries the public SN74LS08
+datasheet; if its source is unavailable, an existing PDF screenshot is retained.
 
 ### Local data and backups
 
@@ -119,6 +204,8 @@ The default workspace is `$XDG_DATA_HOME/microscope-ocr`, or
 `~/.local/share/microscope-ocr`. It contains:
 
 - `library.sqlite3`: scan index, corrected part numbers, markings, and notes.
+- `datasheets/`: downloaded PDFs and source/checksum cache metadata. Attachment
+  links are stored in the library database.
 - `scans/<id>/`: untouched original, annotation, oriented crop, OCR input, optional
   mask, and raw scan metadata.
 - `settings.json`, `window.ini`: recognition/camera preferences and window layout.
@@ -127,8 +214,9 @@ The default workspace is `$XDG_DATA_HOME/microscope-ocr`, or
 **File → Open library folder** opens this location. Close the app and back up the
 whole directory to preserve the index and images together. Exported JSON merges
 the latest corrections with the original raw reading. The workspace stays on your
-computer; only an explicit datasheet search opens a web query. First use of a model
-may download public weights.
+computer. An explicit **Find PDF** request contacts public manufacturer/search
+sites for the entered part number; notes and source photos are not sent. First use
+of a model may download public weights.
 
 Use a separate workspace or open a photo at startup:
 
@@ -144,16 +232,18 @@ OCR; suggestions do not verify a component's identity.
 
 ## Current pipeline
 
-1. Segment the image with FastSAM or YOLO instance-segmentation weights.
+1. Segment the image with FastSAM/YOLO weights, or use the dark/gray mask strategy.
 2. With FastSAM, rank masks by size, rectangularity, darkness, and low color
    saturation. Select the strongest candidate, rejecting small regions and masks
    spanning three or more image edges.
-3. Keep the main mask component and fill holes.
+3. Optionally refine the neural mask with the adjustable dark/gray mask. Keep the
+   main component and fill holes.
 4. Fit a rotated rectangle and deskew the image and mask.
 5. Find the largest rectangle fully inside the inset mask using a linear-time
    histogram/stack algorithm. This replaces the old brute-force corner search.
-6. Optionally run Tesseract on the crop at four orientations, with grayscale and
-   thresholded variants. Part numbers are not passed through a spell checker.
+6. Run Tesseract with the selected filtering, polarity, rotation, and character
+   options. Compare grayscale/contrast/threshold variants, plus adaptive
+   thresholding when enabled. Part numbers are not passed through a spell checker.
 
 The overlay shows the mask in green, the outer rectangle in blue, and the final
 crop in red. Saved results include the original-resolution mask, straightened
@@ -207,9 +297,10 @@ encoder (`mobileclip2_b.ts`) into the working directory on first use. Later runs
 can reuse these files offline. PyTorch automatically selects a supported GPU when
 available; `--device cpu` forces CPU inference.
 
-## Run
+## Command-line pipeline and older demo
 
-Desktop: select an image, click **Segment + Crop**, inspect the straightened crop,
+For the main desktop application, use `./run.sh`. In the earlier standalone demo,
+select an image, click **Segment + Crop**, inspect the straightened crop,
 then **Save Results**. The first run may take longer while weights download;
 inference runs in a worker thread to keep the window responsive.
 
@@ -265,7 +356,7 @@ the example. Its **Custom trained YOLO** mode needs your own model path.
 | `app.py`, `microscope_ocr/` | Main Qt desktop application, camera/analysis workers, OCR, and local library. |
 | `run.sh`, `install-desktop.py` | Application launch and Linux menu integration. |
 | `main.py` | Earlier Tkinter toolkit launcher, preserved alongside the current Qt application. |
-| `histogram.py` | Standalone intensity selection, histogram analysis, and image statistics tool. |
+| `histogram.py` | Standalone histogram/mask tool; shares the corrected color-mask calculation with the main app. |
 | `clear-ocr.py`, `invert-color.py` | Earlier OCR cleanup and color inversion experiments. |
 | `mean-filter.py`, `median-filter.py` | Standalone image filtering experiments. |
 | `chip-detection-demo.py` | Desktop segmentation, crop, histogram, optional OCR, and export. |
@@ -273,12 +364,14 @@ the example. Its **Custom trained YOLO** mode needs your own model path.
 | `test_chip_pipeline.py` | Geometry and candidate-ranking regression tests without model downloads. |
 | `ocr-text-demo.py` | Earlier standalone Tesseract image experiment. |
 | `shape-detection-demo.py` | Earlier camera contour viewer and masked-image export; camera index `0`. |
-| `datasheet-scraper.py` | Separate keyword-to-search-link experiment; not connected to OCR. |
+| `datasheet-scraper.py` | Compatibility CLI for the main app's PDF-first datasheet lookup. |
+| `microscope_ocr/processing.py`, `image_tools.py` | Shared masking/filtering functions and the integrated histogram/preview dialog. |
+| `microscope_ocr/datasheets.py` | AllDataSheet-first discovery, PDF/viewer link following, download validation, and caching. |
 | `images/`, `images/Tests/` | Sample component photographs and earlier preprocessing test images. |
 | `docs/screenshots/`, `scripts/capture_readme.py` | README screenshots, saved sample artifacts, and the capture script. |
 
-There is no resistor color-band decoder, automatic part-number verification,
-component database, or integrated datasheet download. The older `main.py` live OCR
+There is no resistor color-band decoder, automatic part-number verification, or
+component database. The older `main.py` live OCR
 application with tuning sliders was deleted in commit `5322375` on May 16, 2025;
 its source remains available with `git show 5322375^:main.py`. A later Tkinter
 toolkit launcher was added as `main.py` and is preserved here. Use `./run.sh` for
@@ -287,11 +380,13 @@ the current Qt inspection workspace.
 Run the geometry, desktop, persistence, and OCR regression checks:
 
 ```bash
-QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest -v test_chip_pipeline test_desktop
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest -v test_chip_pipeline test_desktop test_processing test_datasheets
 ```
 
-These verify rectangle containment and optimality, rotated packages with leads,
-mask cleanup, and candidate selection. They do not measure real-world detection
+These verify geometry, masking, filtering, desktop workflows, persistence, PDF
+discovery/download/caching, exports, and browser fallback. Network behavior is
+mocked in unit tests; manual live checks retrieved TI PDFs for LM358 and SN74LS08.
+They do not measure real-world detection
 accuracy. The sample photographs are a small manual smoke test, not a labeled
 validation dataset.
 

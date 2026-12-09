@@ -21,6 +21,8 @@ from PyQt6.QtTest import QTest
 from chip_pipeline import load_image
 from microscope_ocr.app import MainWindow, create_application
 from microscope_ocr.engine import ScanEngine
+from microscope_ocr.image_tools import ImageToolsDialog
+from microscope_ocr.datasheets import lookup_datasheet
 from microscope_ocr.widgets import SettingsDialog
 
 
@@ -127,6 +129,36 @@ def main():
                                    ("crop.png", "13-straightened-crop.png")):
                 shutil.copyfile(directory / source, destination / target)
                 print(f"Copied actual inspection artifact {target}", flush=True)
+
+            tools = ImageToolsDialog(window.source_image, window.preferences, window)
+            tools.show()
+            capture(tools, "14-image-tools-mask.png")
+            tools.filter.setCurrentIndex(tools.filter.findData("median"))
+            tools.brightness.setValue(15)
+            tools.contrast.setValue(120)
+            tools.adaptive.setChecked(True)
+            tools.refresh_preview()
+            tools.previews.setCurrentWidget(tools.processed)
+            tools.controls_scroll.verticalScrollBar().setValue(0)
+            capture(tools, "16-image-tools-ocr.png")
+            tools.close()
+
+            # The bundled SN74LS08N package belongs to the SN74LS08 family. This
+            # explicit family query illustrates a real manufacturer PDF lookup;
+            # the app never strips package suffixes without a user's edit.
+            window.show_scan(records["img2.jpg"]["id"])
+            window.part.setText("SN74LS08")
+            window.save_changes()
+            print("Looking up the SN74LS08 family PDF for the download screenshot", flush=True)
+            pdf = lookup_datasheet("SN74LS08", window.library.root / "datasheets", budget=15)
+            if pdf.path:
+                window.library.attach_datasheet(window.current_id, pdf.part, pdf.path, pdf.url)
+                window.refresh_datasheet(force=True)
+                window.update_actions()
+                window.statusBar().showMessage("Downloaded manufacturer PDF for SN74LS08 · sample package marked SN74LS08N")
+                capture(window, "15-saved-datasheet.png")
+            else:
+                print("PDF source unavailable; keeping any previously captured PDF screenshot", flush=True)
         finally:
             window.close()
             deadline = monotonic() + 30

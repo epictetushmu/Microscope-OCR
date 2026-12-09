@@ -7,7 +7,34 @@ from time import monotonic
 import cv2
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from .engine import ScanEngine
+from .engine import ScanEngine, ChipNotFoundError
+from .datasheets import lookup_datasheet
+
+
+class DatasheetWorker(QThread):
+    progress = pyqtSignal(str)
+    completed = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, library, scan_id, part, parent=None):
+        super().__init__(parent)
+        self.library, self.scan_id, self.part = library, scan_id, part
+        self.was_cancelled = False
+
+    def run(self):
+        try:
+            result = lookup_datasheet(self.part, self.library.root / "datasheets",
+                                      cancelled=self.isInterruptionRequested, progress=self.progress.emit)
+            if self.isInterruptionRequested():
+                self.was_cancelled = True
+                return
+            if result.path is not None:
+                self.library.attach_datasheet(self.scan_id, self.part, result.path, result.url)
+            self.completed.emit(result)
+        except InterruptedError:
+            self.was_cancelled = True
+        except Exception as error:
+            self.failed.emit(str(error))
 
 
 class AnalysisWorker(QThread):
@@ -15,6 +42,9 @@ class AnalysisWorker(QThread):
     completed = pyqtSignal(object)
     failed = pyqtSignal(str)
     cancelled = pyqtSignal()
+    detection_ready = pyqtSignal(object)
+    detection_finished = pyqtSignal()
+    detection_missing = pyqtSignal()
 
     def __init__(self, library, parent=None):
         super().__init__(parent)
@@ -22,9 +52,9 @@ class AnalysisWorker(QThread):
         self.jobs = Queue(maxsize=1)
         self.cancellation = Event()
 
-    def submit(self, image, source, settings, roi=None):
+    def submit(self, image, source, settings, roi=None, *, preview_only=False):
         self.cancellation.clear()
-        self.jobs.put_nowait((image.copy(), source, dict(settings), roi))
+        self.jobs.put_nowait((image.copy(), source, dict(settings), roi, preview_only))
 
     def cancel(self):
         self.cancellation.set()
@@ -37,18 +67,34 @@ class AnalysisWorker(QThread):
         engine = ScanEngine()
         while not self.isInterruptionRequested():
             try:
-                image, source, settings, roi = self.jobs.get(timeout=0.15)
+                image, source, settings, roi, preview_only = self.jobs.get(timeout=0.15)
             except Empty:
                 continue
             try:
+                if preview_only:
+                    preview = engine.locate(image, source, settings, roi,
+                                            cancelled=self.cancellation.is_set,
+                                            progress=self.progress.emit)
+                    if self.cancellation.is_set():
+                        raise InterruptedError()
+                    self.detection_ready.emit(preview)
+                    self.detection_finished.emit()
+                    continue
+
+                def publish_detection(preview):
+                    if not self.cancellation.is_set():
+                        self.detection_ready.emit(preview)
                 result = engine.analyze(image, source, settings, roi,
                                         cancelled=self.cancellation.is_set,
-                                        progress=self.progress.emit)
+                                        progress=self.progress.emit,
+                                        on_detection=publish_detection, stop_without_box=True)
                 if self.cancellation.is_set():
                     raise InterruptedError()
                 self.progress.emit("Saving inspection to your library")
                 record = self.library.save(result, settings)
                 self.completed.emit(record)
+            except ChipNotFoundError:
+                self.detection_missing.emit()
             except InterruptedError:
                 self.cancelled.emit()
             except Exception as error:
