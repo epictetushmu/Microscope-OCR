@@ -1,7 +1,7 @@
 # Microscope OCR
 
 A local desktop workspace for capturing microscope images, reading component
-markings, and keeping a searchable inspection library. It combines neural
+markings, decoding resistor values, and keeping a searchable inspection library. It combines neural
 segmentation, OpenCV crop refinement, and Tesseract OCR. Earlier experimental
 scripts remain available alongside the main application.
 
@@ -60,6 +60,53 @@ and camera capture run outside the GUI thread. If automatic detection finds no
 boundary, the app pauses with **NO CHIP FOUND** before OCR and saves no inspection.
 Draw a region, adjust the mask, or switch **Find chip OFF** to read the full frame.
 The strongest automatic candidate is analyzed per scan.
+
+### Resistor mode: THT color bands and SMD codes
+
+1. Select **Resistor · box to decode** in the sidebar's **Inspection mode** selector.
+2. Open a photo or capture a frame. Draw a tight box around the resistor **body**,
+   excluding leads and nearby components. Releasing the box opens the decoder.
+   **R** starts another selection; **F5** reopens the current selection.
+3. Choose **THT · color bands** or **SMD · printed code** in the tool:
+   - **THT** suggests colors from the selected body. Choose 3, 4, 5, or 6 bands;
+     check each color, reverse the reading order if needed, and correct colors
+     using the labeled dropdowns. Vertical bodies rotate automatically; the angle
+     control helps straighten diagonal parts. Three bands assume ±20%; four/five
+     include tolerance; six also show the temperature coefficient.
+   - **SMD** runs OCR specifically for short resistor markings. Review its
+     alternatives or type the marking directly. Supported formats include `472`
+     (4.7 kΩ), `1001` (1 kΩ), `4R7` (4.7 Ω), `R100` (100 mΩ), EIA-96 `01C`
+     (10 kΩ), and zero-ohm jumpers. The calculation is displayed beside the image.
+4. **Confirm value · overlay + save** puts the type and value over the selected
+   resistor and saves the inspection. The library and export retain the original
+   image, annotated image, crop, inputs, numeric ohms, tolerance when available,
+   and calculation. **Edit resistor decoding** restores the confirmed inputs;
+   saving a correction creates a new inspection and keeps the earlier record.
+
+THT color detection is a lighting-sensitive suggestion, not a trained resistor
+classifier. Verify gold/silver, brown, band count, and direction before confirming.
+The operator chooses THT or SMD. SMD tolerance is not inferred from a value marking;
+unmarked resistors and manufacturer-specific codes need another source. Resistor
+mode uses your box and does not run chip segmentation or full-frame batch OCR.
+Chip mode and its capture switches remain available in the mode selector.
+
+Calculations follow [Vishay's color-code chart](https://www.vishay.com/docs/20143/colorcod.pdf)
+and the [Yageo marking guide, including its EIA-96 table](https://yageogroup.com/content/Resource%20Library/Product%20Guide-Catalog/yageo_PYu-R_Marking_3_19050818_924.pdf).
+Sixth-band temperature coefficient conventions can depend on the resistor family.
+
+| THT band review | SMD code review |
+| --- | --- |
+| [![THT resistor decoder with detected bands, editable colors, and resistance calculation](docs/screenshots/17-resistor-tht.png)](docs/screenshots/17-resistor-tht.png) | [![SMD resistor decoder showing a short numeric OCR reading and its calculated value overlay](docs/screenshots/18-resistor-smd.png)](docs/screenshots/18-resistor-smd.png) |
+
+[![Saved resistor inspection with value overlay and the resistor mode selector](docs/screenshots/19-resistor-overlay.png)](docs/screenshots/19-resistor-overlay.png)
+
+These resistor screenshots use explicitly **illustrative, generated test images**,
+not microscope photographs or evidence of real-world recognition accuracy.
+Regenerate them without a camera or model download:
+
+```bash
+.venv/bin/python scripts/capture_resistors.py
+```
 
 ### Image tools: the earlier experiments, integrated
 
@@ -367,11 +414,11 @@ the example. Its **Custom trained YOLO** mode needs your own model path.
 | `datasheet-scraper.py` | Compatibility CLI for the main app's PDF-first datasheet lookup. |
 | `microscope_ocr/processing.py`, `image_tools.py` | Shared masking/filtering functions and the integrated histogram/preview dialog. |
 | `microscope_ocr/datasheets.py` | AllDataSheet-first discovery, PDF/viewer link following, download validation, and caching. |
+| `microscope_ocr/resistors.py`, `resistor_tools.py` | THT band suggestions, resistor value calculations, short-code SMD OCR, overlay, and review tool. |
 | `images/`, `images/Tests/` | Sample component photographs and earlier preprocessing test images. |
 | `docs/screenshots/`, `scripts/capture_readme.py` | README screenshots, saved sample artifacts, and the capture script. |
 
-There is no resistor color-band decoder, automatic part-number verification, or
-component database. The older `main.py` live OCR
+There is no automatic part-number verification or component database. The older `main.py` live OCR
 application with tuning sliders was deleted in commit `5322375` on May 16, 2025;
 its source remains available with `git show 5322375^:main.py`. A later Tkinter
 toolkit launcher was added as `main.py` and is preserved here. Use `./run.sh` for
@@ -380,11 +427,12 @@ the current Qt inspection workspace.
 Run the geometry, desktop, persistence, and OCR regression checks:
 
 ```bash
-QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest -v test_chip_pipeline test_desktop test_processing test_datasheets
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest -v test_chip_pipeline test_desktop test_processing test_datasheets test_resistors
 ```
 
 These verify geometry, masking, filtering, desktop workflows, persistence, PDF
-discovery/download/caching, exports, and browser fallback. Network behavior is
+discovery/download/caching, exports, browser fallback, resistor reference values,
+band suggestions, SMD OCR, and the box-to-overlay workflow. Network behavior is
 mocked in unit tests; manual live checks retrieved TI PDFs for LM358 and SN74LS08.
 They do not measure real-world detection
 accuracy. The sample photographs are a small manual smoke test, not a labeled

@@ -11,6 +11,7 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 
 import cv2
@@ -27,6 +28,7 @@ from chip_pipeline import IMAGE_EXTENSIONS, ROOT, load_image
 from .storage import ScanLibrary
 from .datasheets import search_url
 from .image_tools import ImageToolsDialog
+from .resistor_tools import ResistorToolsDialog
 from .theme import STYLE
 from .widgets import DEFAULT_SETTINGS, ImageView, SettingsDialog
 from .workers import AnalysisWorker, CameraWorker, DatasheetWorker
@@ -86,6 +88,9 @@ class MainWindow(QMainWindow):
         self.busy = False
         self.detection_preview = None
         self.job_kind = None
+        self.resistor_dialog = None
+        self.resistor_dialog_pending = False
+        self.current_component_type = "chip"
         self.loading_record = False
         self.dirty = False
         self.batch = deque()
@@ -166,6 +171,13 @@ class MainWindow(QMainWindow):
         left = QVBoxLayout(sidebar)
         left.setContentsMargins(16, 20, 16, 16)
         left.setSpacing(12)
+        left.addWidget(heading("INSPECTION MODE"))
+        self.inspection_mode = QComboBox()
+        self.inspection_mode.addItem("Chip · OCR + datasheet", "chip")
+        self.inspection_mode.addItem("Resistor · box to decode", "resistor")
+        self.inspection_mode.setCurrentIndex(1 if self.preferences.get("inspection_mode") == "resistor" else 0)
+        self.inspection_mode.currentIndexChanged.connect(self.change_inspection_mode)
+        left.addWidget(self.inspection_mode)
         left.addWidget(heading("CAPTURE"))
         self.camera_button = QPushButton("Connect microscope")
         self.camera_button.clicked.connect(self.toggle_camera)
@@ -281,13 +293,18 @@ class MainWindow(QMainWindow):
         self.result_status.setWordWrap(True)
         right.addWidget(self.result_status)
         right.addSpacing(8)
-        right.addWidget(heading("PART NUMBER"))
+        self.part_heading = heading("PART NUMBER")
+        right.addWidget(self.part_heading)
         self.part = QLineEdit()
         self.part.setPlaceholderText("Confirm or enter the part number")
         right.addWidget(self.part)
         self.candidates = heading("OCR suggestions will appear here.", "muted")
         self.candidates.setWordWrap(True)
         right.addWidget(self.candidates)
+        self.edit_resistor_button = QPushButton("Edit resistor decoding…")
+        self.edit_resistor_button.clicked.connect(lambda: self.open_resistor_tools(use_saved=True))
+        self.edit_resistor_button.hide()
+        right.addWidget(self.edit_resistor_button)
         self.alternatives = QComboBox()
         self.alternatives.addItem("Choose an alternate reading…", "")
         self.alternatives.currentIndexChanged.connect(self.choose_alternative)
@@ -411,19 +428,21 @@ class MainWindow(QMainWindow):
 
     def update_actions(self, *_):
         self.sync_capture_controls()
+        resistor = self.resistor_mode()
         has_source = self.source_image is not None
         live = self.tabs.currentIndex() == 2
         can_analyze = self.latest_frame is not None if live else has_source
-        self.analyze_button.setEnabled(can_analyze and not self.busy and bool(shutil.which("tesseract")))
+        self.analyze_button.setEnabled(can_analyze and not self.busy and (resistor or bool(shutil.which("tesseract"))))
         self.analyze_action.setEnabled(self.analyze_button.isEnabled())
         self.capture_button.setEnabled(self.latest_frame is not None and not self.busy)
-        self.capture_auto_button.setEnabled(not self.busy)
-        self.detection_button.setEnabled(not self.busy)
+        self.inspection_mode.setEnabled(not self.busy)
+        self.capture_auto_button.setEnabled(not self.busy and not resistor)
+        self.detection_button.setEnabled(not self.busy and not resistor)
         editing = isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox))
         self.capture_action.setEnabled(self.capture_button.isEnabled() and not editing)
         self.open_button.setEnabled(not self.busy)
         self.open_action.setEnabled(not self.busy)
-        self.batch_action.setEnabled(not self.busy)
+        self.batch_action.setEnabled(not self.busy and not resistor)
         self.history.setEnabled(not self.busy)
         self.region_button.setEnabled((has_source or self.latest_frame is not None) and not self.busy)
         self.region_action.setEnabled(self.region_button.isEnabled() and not editing)
@@ -432,6 +451,8 @@ class MainWindow(QMainWindow):
         self.clear_region_button.setEnabled(self.inspection_view.region is not None and not self.busy)
         if self.busy:
             self.analyze_button.setText("Finding chip…" if self.job_kind == "preview" else "Processing…")
+        elif resistor:
+            self.analyze_button.setText("Decode resistor · F5" if self.inspection_view.region is not None else "Box resistor · F5")
         elif self.inspection_view.region is not None and not live:
             self.analyze_button.setText("Read selection · F5")
         elif self.preferences.get("auto_crop", True):
@@ -440,13 +461,16 @@ class MainWindow(QMainWindow):
         else:
             self.analyze_button.setText("Read full frame · F5")
         has_record = self.current_id is not None and not self.busy
+        self.edit_resistor_button.setEnabled(has_record)
+        self.edit_resistor_button.setVisible(self.current_component_type == "resistor" and self.current_id is not None)
         for widget in (self.part, self.markings, self.notes, self.save_button,
                        self.copy_button, self.raw_button, self.export_button, self.alternatives):
             widget.setEnabled(has_record)
         looking = self.datasheet_worker is not None and self.datasheet_worker.isRunning()
-        self.search_datasheet_button.setEnabled(has_record and bool(self.part.text().strip()) and not looking)
+        chip_record = self.current_component_type != "resistor"
+        self.search_datasheet_button.setEnabled(has_record and chip_record and bool(self.part.text().strip()) and not looking)
         self.open_pdf_button.setEnabled(has_record and self.saved_pdf is not None)
-        self.alldatasheet_button.setEnabled(has_record and bool(self.part.text().strip()))
+        self.alldatasheet_button.setEnabled(has_record and chip_record and bool(self.part.text().strip()))
         self.export_csv_button.setEnabled(int(self.library_count.text() or "0") > 0)
 
     def focus_changed(self, *_):
@@ -464,6 +488,10 @@ class MainWindow(QMainWindow):
             button.setText(text)
             button.blockSignals(False)
         self.capture_button.setText("Capture + analyze · Space" if auto else "Capture frame · Space")
+        if self.resistor_mode():
+            self.capture_button.setText("Capture + box resistor · Space")
+            self.capture_hint.setText("Capture → box the resistor body.\nChoose THT colors or SMD code.")
+            return
         selected = self.inspection_view.region is not None
         step = "Read the selected region" if selected else "Find chip → crop → read text" if detect else "Read the full frame"
         if detect and not auto:
@@ -476,6 +504,24 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Capture shows the chip box, then reads its text" if enabled else "Capture shows the chip box and pauses; F5 reads its text")
         else:
             self.sync_capture_controls()
+
+    def resistor_mode(self):
+        return self.preferences.get("inspection_mode", "chip") == "resistor"
+
+    def change_inspection_mode(self):
+        mode = self.inspection_mode.currentData()
+        if not self.save_preferences({"inspection_mode": mode}):
+            self.inspection_mode.blockSignals(True)
+            self.inspection_mode.setCurrentIndex(1 if self.resistor_mode() else 0)
+            self.inspection_mode.blockSignals(False)
+            return
+        if mode == "resistor":
+            if self.source_image is not None or self.latest_frame is not None:
+                self.region_button.setChecked(True)
+            self.statusBar().showMessage("Resistor mode · box the body, then choose THT color bands or an SMD printed code")
+        else:
+            self.region_button.setChecked(False)
+            self.statusBar().showMessage("Chip mode · F5 detects and reads the chip marking")
 
     def toggle_detection(self, enabled):
         if self.save_preferences({"auto_crop": enabled}):
@@ -503,6 +549,12 @@ class MainWindow(QMainWindow):
 
     def start_batch(self, paths):
         if self.busy or not self.save_changes():
+            return
+        if self.resistor_mode():
+            paths = list(paths)
+            if paths:
+                self.load_source(Path(paths[0]))
+                self.statusBar().showMessage("Resistor mode works on a boxed region. Opened the first image; box a resistor to decode it.")
             return
         self.batch = deque(Path(path) for path in paths)
         self.batch_active = True
@@ -535,6 +587,10 @@ class MainWindow(QMainWindow):
 
     def set_source(self, image, name):
         self.detection_preview = None
+        self.current_component_type = "chip"
+        self.part_heading.setText("PART NUMBER")
+        self.part.setReadOnly(False)
+        self.raw_button.setText("Raw reading")
         self.source_image, self.source_name, self.current_id = image.copy(), name, None
         self.loading_record = True
         self.part.clear()
@@ -557,10 +613,15 @@ class MainWindow(QMainWindow):
         self.alternatives.clear()
         self.alternatives.addItem("Choose an alternate reading…", "")
         self.alternatives.blockSignals(False)
+        self.alternatives.setVisible(True)
         self.save_state.setText("This image will save when analyzed")
         self.refresh_datasheet()
         self.statusBar().showMessage("Image ready · F5 to analyze, or R to select a marking region")
         self.update_actions()
+        if self.resistor_mode():
+            self.region_button.setChecked(True)
+            self.result_status.setText("Resistor mode · box the resistor body")
+            self.crop_status.setText("Choose THT colors or SMD code after drawing the box")
 
     def analyze(self):
         if self.busy or not self.save_changes():
@@ -571,6 +632,13 @@ class MainWindow(QMainWindow):
             if not self.capture_frame(run_auto=False):
                 return
         if self.source_image is None:
+            return
+        if self.resistor_mode():
+            if self.inspection_view.region is None:
+                self.region_button.setChecked(True)
+                self.statusBar().showMessage("Draw a box around the resistor body to open the THT / SMD decoder")
+            else:
+                self.open_resistor_tools()
             return
         self.job_kind = "analysis"
         self.set_busy(True)
@@ -690,7 +758,10 @@ class MainWindow(QMainWindow):
         for record in rows:
             date = datetime.fromisoformat(record["created"]).astimezone().strftime("%d %b · %H:%M")
             title = record["part"] or "Unidentified component"
-            item = QListWidgetItem(f"{title}\n{date}  ·  {record['confidence']:.0f}% OCR")
+            method = record["method"]
+            detail = ("THT · confirmed" if method.startswith("THT resistor") else
+                      "SMD · confirmed" if method.startswith("SMD resistor") else f"{record['confidence']:.0f}% OCR")
+            item = QListWidgetItem(f"{title}\n{date}  ·  {detail}")
             item.setData(Qt.ItemDataRole.UserRole, record["id"])
             item.setToolTip(f"{record['source']}\n{record['text']}")
             self.history.addItem(item)
@@ -718,6 +789,16 @@ class MainWindow(QMainWindow):
             self.problem(f"Cannot load this inspection: {error}")
             return
         self.current_id, self.source_image, self.source_name = scan_id, original, record["source"]
+        self.history.clearSelection()
+        for index in range(self.history.count()):
+            item = self.history.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == scan_id:
+                self.history.setCurrentItem(item)
+                break
+        self.current_component_type = details.get("segmentation", {}).get("component_type", "chip")
+        self.part_heading.setText("RESISTANCE" if self.current_component_type == "resistor" else "PART NUMBER")
+        self.part.setReadOnly(self.current_component_type == "resistor")
+        self.raw_button.setText("Source reading" if self.current_component_type == "resistor" else "Raw reading")
         self.inspection_view.set_image(annotated)
         self.original_view.set_image(original)
         self.crop_view.set_image(crop)
@@ -731,17 +812,26 @@ class MainWindow(QMainWindow):
         self.dirty = False
         self.source_label.setText(f"{Path(record['source']).name}  ·  {original.shape[1]} × {original.shape[0]}")
         self.result_status.setText(f"{record['method']}\nOCR confidence {record['confidence']:.0f}% · {record['elapsed']:.1f}s")
+        if self.current_component_type == "resistor":
+            resistor = details["segmentation"]["resistor"]
+            self.result_status.setText(f"{resistor['kind']} resistor · confirmed\n{resistor['label']}")
         candidates = details.get("candidates", [])
         self.candidates.setText(f"{len(candidates)} alternate reading(s) · confirm against the crop"
                                 if candidates else "No part number found. Enter it manually.")
+        if self.current_component_type == "resistor":
+            self.candidates.setText(resistor["calculation"])
         self.candidates.setToolTip(", ".join(candidates))
         self.alternatives.blockSignals(True)
         self.alternatives.clear()
         self.alternatives.addItem("Choose an alternate reading…", "")
         for candidate in details.get("candidates", []):
             self.alternatives.addItem(candidate, candidate)
+        self.alternatives.setVisible(self.current_component_type != "resistor")
         self.alternatives.blockSignals(False)
         self.crop_status.setText(f"{crop.shape[1]} × {crop.shape[0]} · rotated {details.get('rotation', 0)}° for OCR")
+        if self.current_component_type == "resistor":
+            self.crop_status.setText(f"{resistor['kind']} resistor · selected body · {crop.shape[1]} × {crop.shape[0]}")
+        self.crop_tabs.setTabText(1, "Body grayscale" if self.current_component_type == "resistor" and resistor["kind"] == "THT" else "OCR input")
         self.save_state.setText("Saved locally · edits save automatically")
         self.tabs.setCurrentIndex(0)
         self.refresh_datasheet(force=True)
@@ -780,6 +870,11 @@ class MainWindow(QMainWindow):
     def show_raw_reading(self):
         if self.current_id:
             details = self.library.details(self.current_id)
+            if self.current_component_type == "resistor":
+                resistor = details["segmentation"]["resistor"]
+                source = (resistor["raw_ocr_text"] or "Manually entered SMD code.") if resistor["kind"] == "SMD" else " · ".join(resistor["bands"])
+                QMessageBox.information(self, "Resistor source reading", f"{resistor['kind']} · {resistor['code']}\n\n{source}")
+                return
             QMessageBox.information(self, "Original OCR reading", details.get("raw_text", "") or "No readable text detected.")
 
     def search_datasheet(self):
@@ -806,7 +901,10 @@ class MainWindow(QMainWindow):
             return
         self.pdf_key = key
         self.saved_pdf = self.library.datasheet(*key) if key[0] and key[1] else None
-        if self.saved_pdf:
+        if self.current_component_type == "resistor":
+            self.datasheet_status.setText("Resistor value decoded from the confirmed bands or printed code.")
+            self.datasheet_status.setToolTip("")
+        elif self.saved_pdf:
             self.datasheet_status.setText(f"PDF saved for {self.part.text().strip()}")
             self.datasheet_status.setToolTip(self.saved_pdf["url"])
         else:
@@ -926,7 +1024,9 @@ class MainWindow(QMainWindow):
                 self.inspection_view.set_image(self.source_image)
         self.inspection_view.set_selection_mode(enabled)
         if enabled:
-            self.statusBar().showMessage("Drag a box around the marking, then press F5. The selected region bypasses automatic detection.")
+            self.statusBar().showMessage("Drag a tight box around the resistor body. The THT / SMD decoder opens when you release."
+                                        if self.resistor_mode() else
+                                        "Drag a box around the marking, then press F5. The selected region bypasses automatic detection.")
 
     def clear_region(self):
         self.inspection_view.clear_region()
@@ -936,7 +1036,41 @@ class MainWindow(QMainWindow):
         self.clear_region_button.setEnabled(region is not None and not self.busy)
         if region:
             self.statusBar().showMessage(f"Selected region: {region[2] - region[0]} × {region[3] - region[1]} · F5 to read")
+            if self.resistor_mode() and not self.busy and not self.resistor_dialog_pending and self.resistor_dialog is None:
+                self.resistor_dialog_pending = True
+                QTimer.singleShot(0, self.open_resistor_tools)
         self.update_actions()
+
+    def open_resistor_tools(self, *, use_saved=False):
+        self.resistor_dialog_pending = False
+        if self.busy or self.closing or self.resistor_dialog is not None or (not self.resistor_mode() and not use_saved):
+            return
+        region = self.inspection_view.region
+        previous = None
+        if use_saved and self.current_id is not None and self.current_component_type == "resistor":
+            metadata = self.library.details(self.current_id)["segmentation"]
+            region, previous = metadata["roi"], metadata["resistor"]
+        if self.source_image is None or region is None or not self.save_changes():
+            return
+        self.region_button.setChecked(False)
+        dialog = ResistorToolsDialog(self.source_image, self.source_name, region, self.preferences, self, previous=previous)
+        self.resistor_dialog = dialog
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted and dialog.result is not None:
+                self.save_preferences(dialog.values())
+                try:
+                    record = self.library.save(dialog.result, self.preferences)
+                    if previous and self.notes.toPlainText():
+                        self.library.update(record["id"], part=record["part"], text=record["text"], notes=self.notes.toPlainText())
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    self.problem(f"Could not save resistor inspection: {error}")
+                    return
+                self.refresh_history()
+                self.show_scan(record["id"])
+                self.statusBar().showMessage(f"Resistor saved · {dialog.value.label} · overlay included in export")
+        finally:
+            self.resistor_dialog = None
+            dialog.deleteLater()
 
     def toggle_camera(self):
         if self.camera is not None and self.camera.isRunning():
@@ -990,6 +1124,9 @@ class MainWindow(QMainWindow):
             return False
         name = f"Camera {self.preferences['camera_source']} · {datetime.now().astimezone():%Y-%m-%d %H-%M-%S}"
         self.set_source(self.latest_frame.copy(), name)
+        if self.resistor_mode():
+            self.statusBar().showMessage("Frame captured · box the resistor body to choose THT colors or SMD code")
+            return True
         if run_auto and self.preferences.get("auto_analyze_capture", False):
             self.analyze()
         elif run_auto and self.preferences.get("auto_crop", True):
@@ -1017,6 +1154,7 @@ class MainWindow(QMainWindow):
             "4. Review the crop, correct markings and confirm the part number.\n"
             "5. Add notes, find a datasheet PDF, or export the inspection.\n"
             "Image tools (Ctrl+I) provides histogram/mask and OCR filtering controls.\n"
+            "Resistor mode: box the body, choose THT colors or SMD printed code, then confirm the value overlay.\n"
             "Capture shows the chip box first. AUTO continues OCR; MANUAL pauses until F5.\n"
             "Find chip: ON crops a chip; OFF reads the full frame or drawn region.\n"
             "Find PDF searches AllDataSheet and follows its document links.\n\n"
@@ -1037,6 +1175,11 @@ class MainWindow(QMainWindow):
         self.import_images([path for path in paths if Path(path).suffix.lower() in IMAGE_EXTENSIONS])
 
     def closeEvent(self, event):
+        if self.resistor_dialog is not None:
+            self.resistor_dialog.reject()
+            event.ignore()
+            QTimer.singleShot(150, self.close)
+            return
         if not self.save_changes():
             event.ignore()
             return
