@@ -17,7 +17,7 @@ from .processing import PROCESSING_DEFAULTS
 
 DEFAULT_SETTINGS = dict(camera_source="0", resolution="1280 × 720", auto_crop=True,
                         auto_analyze_capture=False,
-                        inspection_mode="chip", resistor_kind="THT", resistor_bands=4,
+                        component_kind="IC", resistor_kind="THT", resistor_bands=4,
                         model_mode="FastSAM", model_path="", confidence=0.4,
                         image_size=640, device="auto", **PROCESSING_DEFAULTS)
 

@@ -43,7 +43,7 @@ class ImageToolsDialog(QDialog):
     def __init__(self, image, settings, parent=None, *, manual_region=False):
         super().__init__(parent)
         self.setWindowTitle("Adjust image and mask")
-        self.resize(1180, 800)
+        self.resize(1120, 690)
         self.settings = {**PROCESSING_DEFAULTS, **settings}
         self.manual_region = manual_region
         self.analyze_now = False

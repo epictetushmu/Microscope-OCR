@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import os
@@ -103,11 +104,11 @@ def recognize_text(image: np.ndarray, *, settings: dict | None = None,
         return score
     ordered = sorted(readings, key=rank, reverse=True)
     best = ordered[0][1]
-    alternatives = list(best.candidates)
-    for _, reading in ordered[1:]:
-        if reading.rotation == best.rotation:
-            for token in reading.candidates:
-                if token not in alternatives:
-                    alternatives.append(token)
-    best.candidates = alternatives[:8]
+    same_direction = [reading.candidates for _, reading in ordered
+                      if reading.rotation == best.rotation and reading.candidates]
+    leading_votes = Counter(candidates[0] for candidates in same_direction)
+    exact_votes = Counter(token for candidates in same_direction for token in candidates)
+    # Rank printed part suggestions by agreement without changing the raw OCR.
+    # One highly scored pass can insert a character into an otherwise stable code.
+    best.candidates = sorted(exact_votes, key=lambda token: (-leading_votes[token], -exact_votes[token]))[:8]
     return best

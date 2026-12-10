@@ -15,7 +15,7 @@ entry = applications / "microscope-ocr.desktop"
 entry.write_text("\n".join([
     "[Desktop Entry]", "Type=Application", "Name=Microscope OCR",
     "Comment=Capture, read, and document electronic component markings",
-    f"Exec={desktop_quote(launcher)}", f"Icon={ROOT / 'assets' / 'icon.svg'}",
+    f"Exec={desktop_quote(launcher)}", f"Icon={ROOT / 'assets' / 'icon.png'}",
     f"Path={ROOT}", "Terminal=false", "Categories=Science;Electronics;",
     "Keywords=microscope;OCR;electronics;datasheet;", "StartupNotify=true", "",
 ]), encoding="utf-8")

@@ -24,6 +24,7 @@ from microscope_ocr.app import MainWindow, create_application
 from microscope_ocr.engine import ScanEngine, ScanResult, DetectionPreview, ChipNotFoundError
 from microscope_ocr.ocr import OCRReading, part_candidates, recognize_text
 from microscope_ocr.storage import ScanLibrary
+from microscope_ocr.resistor_board import RotatedRegion
 from microscope_ocr.workers import CameraWorker
 from microscope_ocr.datasheets import DatasheetResult, search_url
 from microscope_ocr.image_tools import ImageToolsDialog
@@ -195,53 +196,233 @@ class EngineTests(unittest.TestCase):
     def test_part_suggestions_require_letters_and_digits(self):
         self.assertEqual(part_candidates("SN74LS08N 2026 LOGO SN74LS08N DG212CJ"), ["SN74LS08N", "DG212CJ"])
 
+    def test_exact_agreement_prioritizes_a_marking_from_the_actual_ocr_passes(self):
+        codes = ["SN74LS08N", "SN74LS08N", "SN74LSO8N", "SN74LSO8N", "SN74LSO08N", "SN74LS08N"]
+        rows = [dict(text=[code], conf=[98 if index == 4 else 32], block_num=[1], par_num=[1], line_num=[1])
+                for index, code in enumerate(codes)]
+        with patch("microscope_ocr.ocr.shutil.which", return_value="tesseract"), \
+             patch("pytesseract.image_to_data", side_effect=rows):
+            output = recognize_text(sample_result().crop, settings={"auto_rotate": False})
+        self.assertEqual(output.candidates[0], "SN74LS08N")
+        self.assertEqual(output.text, "SN74LSO08N")
+
 
 class DesktopTests(unittest.TestCase):
     def setUp(self):
         self.temporary = TemporaryDirectory()
-        self.window = MainWindow(Path(self.temporary.name))
+        self.window = MainWindow(self.temporary.name)
+        self.window.resize(1366, 768)
+        self.window.show()
+        self.tools = self.window.workspace
         self.errors = []
         self.window.problem = self.errors.append
-        self.window.show()
         APP.processEvents()
 
     def tearDown(self):
+        self.tools.dirty = False
         self.window.close()
+        self.assertTrue(wait_until(lambda: not self.window.isVisible()))
         self.assertTrue(wait_until(lambda: not self.window.worker.isRunning()))
-        APP.processEvents()
         self.temporary.cleanup()
 
-    def test_edits_autosave_and_character_shortcuts_do_not_interrupt_typing(self):
-        record = self.window.library.save(sample_result(), {})
-        self.window.refresh_history()
-        self.window.show_scan(record["id"])
-        self.window.details_tabs.setCurrentIndex(1)
-        self.window.notes.setFocus()
-        QTest.keyClicks(self.window.notes, "repair resistor")
-        self.assertIn("repair resistor", self.window.notes.toPlainText())
-        self.assertFalse(self.window.region_button.isChecked())
-        self.assertTrue(wait_until(lambda: not self.window.dirty))
-        self.assertIn("repair resistor", self.window.library.get(record["id"])["notes"])
-        self.assertEqual(self.errors, [])
+    def set_frame(self):
+        self.window.set_source(sample_result().original, "sample.jpg")
+        return self.tools.add_region(RotatedRegion.from_roi((20, 20, 159, 69)), "IC")
 
-    def test_analysis_worker_saves_and_displays_result(self):
-        self.window.set_source(sample_result().original, "source.jpg")
-        with patch("microscope_ocr.workers.ScanEngine.analyze", return_value=sample_result()):
-            self.window.analyze()
+    def ready_pdf(self, part="LM358"):
+        self.set_frame()
+        self.tools.part.setText(part)
+        self.tools.confirm_selected()
+
+    def test_typing_preserves_space_and_r_and_saved_marking(self):
+        self.set_frame()
+        self.tools.marking.setFocus()
+        QTest.keyClicks(self.tools.marking, "repair resistor")
+        self.assertEqual(self.tools.marking.toPlainText(), "repair resistor")
+        self.assertFalse(self.tools.canvas.adding)
+        record = self.window.save_current()
+        self.assertEqual(self.window.library.details(record)["segmentation"]["components"][0]["marking"], "repair resistor")
+
+    def test_manual_capture_reads_the_exact_preview_without_detecting_twice(self):
+        self.window.latest_frame = sample_result().original
+        self.window.update_actions()
+        detection = sample_detection()
+        with patch("microscope_ocr.workers.ScanEngine.locate", return_value=detection) as locate, \
+             patch("microscope_ocr.ocr.recognize_text", return_value=sample_result().reading) as ocr:
+            self.window.capture_action.trigger()
+            self.assertTrue(wait_until(lambda: not self.window.busy))
+            self.assertEqual(self.tools.current().ref, "U1")
+            self.assertIsNotNone(self.tools.crop_view.item)
+            self.assertIn("Chip box ready", self.window.statusBar().currentMessage())
+            self.assertEqual(self.window.library.count(), 0)
+            ocr.assert_not_called()
+            self.window.read_action.trigger()
+            self.assertTrue(wait_until(lambda: not self.window.busy))
+        locate.assert_called_once()
+        ocr.assert_called_once()
+        self.assertIs(ocr.call_args.args[0], detection.crop)
+        self.assertEqual(self.tools.current().part, "SN74LS08N")
+        self.assertEqual(self.tools.current().status, "Review")
+        scan_id = self.window.save_current()
+        directory = self.window.library.directory(scan_id)
+        self.assertTrue((directory / "components/U1-mask.png").is_file())
+        self.window.set_source(sample_result().original, "different")
+        self.window.show_scan(scan_id)
+        np.testing.assert_array_equal(self.tools.current().detection_mask, detection.mask)
+        np.testing.assert_array_equal(self.tools.current().crop(self.tools.image), detection.crop)
+
+    def test_capture_auto_saves_a_draft_while_detection_off_bypasses_the_model(self):
+        self.window.latest_frame = sample_result().original
+        self.window.update_actions()
+        self.window.detection_button.click()
+        self.window.capture_auto_button.click()
+        with patch("microscope_ocr.workers.ScanEngine.locate") as locate, \
+             patch("microscope_ocr.ocr.recognize_text", return_value=sample_result().reading):
+            self.window.capture_frame()
+            self.assertTrue(wait_until(lambda: not self.window.busy))
+        locate.assert_not_called()
+        details = self.window.library.details(self.window.current_id)
+        self.assertEqual(details["method"], "Inspection draft")
+        self.assertTrue(details["settings"]["auto_analyze_capture"])
+        self.assertFalse(details["settings"]["auto_crop"])
+
+    def test_auto_capture_shows_box_before_text_and_draft(self):
+        from threading import Event
+        release = Event()
+        self.window.save_preferences({"auto_analyze_capture": True})
+        self.window.latest_frame = sample_result().original
+        with patch("microscope_ocr.workers.ScanEngine.locate", return_value=sample_detection()), \
+             patch("microscope_ocr.ocr.recognize_text", side_effect=lambda *a, **k: (release.wait(5), sample_result().reading)[1]):
+            try:
+                self.window.capture_frame()
+                self.assertTrue(wait_until(lambda: self.window.job == "read"))
+                self.assertEqual(self.tools.current().ref, "U1")
+                self.assertIsNotNone(self.tools.crop_view.item)
+                self.assertEqual(self.window.library.count(), 0)
+            finally:
+                release.set()
             self.assertTrue(wait_until(lambda: not self.window.busy))
         self.assertEqual(self.window.library.count(), 1)
-        self.assertEqual(self.window.part.text(), "SN74LS08N")
-        self.assertIsNotNone(self.window.crop_view.item)
+
+    def test_missing_chip_pauses_auto_capture_with_help(self):
+        self.window.save_preferences({"auto_analyze_capture": True})
+        self.window.latest_frame = sample_result().original
+        with patch("microscope_ocr.workers.ScanEngine.locate", return_value=sample_detection(False)), \
+             patch("microscope_ocr.ocr.recognize_text") as ocr:
+            self.window.capture_frame()
+            self.assertTrue(wait_until(lambda: not self.window.busy))
+        ocr.assert_not_called()
+        self.assertIn("No chip found", self.window.statusBar().currentMessage())
+        self.assertEqual(self.window.library.count(), 0)
         self.assertEqual(self.errors, [])
 
-    def test_analysis_failure_leaves_app_usable(self):
-        self.window.set_source(sample_result().original, "source.jpg")
-        with patch("microscope_ocr.workers.ScanEngine.analyze", side_effect=RuntimeError("test camera image failure")):
+    def test_read_failure_leaves_the_box_and_app_usable(self):
+        self.set_frame()
+        with patch("microscope_ocr.ocr.recognize_text", side_effect=RuntimeError("test missing OCR engine")):
             self.window.analyze()
             self.assertTrue(wait_until(lambda: not self.window.busy))
+        self.assertTrue(self.window.open_action.isEnabled())
+        self.assertIn("test missing OCR engine", self.window.statusBar().currentMessage())
+        self.assertEqual(len(self.tools.entries), 1)
+        self.assertTrue(self.window.save_current())
+
+    def test_batch_continues_after_failure_and_reports_totals(self):
+        from chip_pipeline import ROOT
+        with patch("microscope_ocr.workers.ScanEngine.analyze", side_effect=[RuntimeError("bad frame"), sample_result()]):
+            self.window.start_batch([ROOT / "images/img2.jpg", ROOT / "images/img4.jpg"])
+            self.assertTrue(wait_until(lambda: not self.window.busy))
+        self.assertEqual(self.window.library.count(), 1)
+        self.assertIn("1 skipped", self.window.statusBar().currentMessage())
+        self.assertEqual(self.errors, [])
+
+    def test_datasheet_follows_the_requested_component_across_selection_changes(self):
+        from threading import Event
+        release = Event()
+        self.ready_pdf()
+        self.tools.add_region(RotatedRegion.from_roi((50, 20, 120, 70)), "IC")
+        self.tools.part.setText("NE555")
+        self.tools.confirm_selected()
+        self.tools.select("U1")
+        directory = self.window.library.root / "datasheets"
+        directory.mkdir()
+        pdf = directory / "LM358.pdf"
+        pdf.write_bytes(PDF)
+        result = DatasheetResult("LM358", pdf, "https://vendor.example/LM358.pdf", search_url("LM358"))
+
+        def download(*args, **kwargs):
+            release.wait(5)
+            return result
+
+        with patch("microscope_ocr.workers.lookup_datasheet", side_effect=download) as lookup, \
+             patch("microscope_ocr.app.QDesktopServices.openUrl", return_value=True) as opened:
+            try:
+                self.window.search_datasheet()
+                self.tools.select("U2")
+            finally:
+                release.set()
+            self.assertTrue(wait_until(lambda: opened.called and not self.window.datasheet_worker.isRunning()))
+            record_id = self.window.current_id
+            self.assertTrue(opened.call_args.args[0].isLocalFile())
+            self.assertIsNotNone(self.window.library.datasheet(record_id, "LM358", component="U1"))
+            self.assertIsNone(self.window.library.datasheet(record_id, "LM358", component="U2"))
+            self.assertEqual(self.tools.active_id, "U2")
+            self.tools.select("U1")
+            self.window.search_datasheet()
+            self.assertEqual(lookup.call_count, 1)
+            self.tools.part.setText("NE5532")
+            self.assertFalse(self.tools.pdf_button.isEnabled())
+
+    def test_no_pdf_opens_the_matching_alldatasheet_page(self):
+        self.ready_pdf()
+        page = "https://www.alldatasheet.com/datasheet-pdf/view/example/TI/LM358.html"
+        result = DatasheetResult("LM358", None, "", page, message="Open matching datasheet")
+        with patch("microscope_ocr.workers.lookup_datasheet", return_value=result), \
+             patch("microscope_ocr.app.QDesktopServices.openUrl", return_value=True) as opened:
+            self.window.search_datasheet()
+            self.assertTrue(wait_until(lambda: opened.called and not self.window.datasheet_worker.isRunning()))
+            self.assertEqual(opened.call_args.args[0].toString(), page)
+        self.assertTrue(self.tools.pdf_button.isEnabled())
+
+    def test_cancelled_datasheet_does_not_open_a_browser(self):
+        self.ready_pdf()
+        def cancellable(*args, **kwargs):
+            while not kwargs["cancelled"]():
+                sleep(0.01)
+            raise InterruptedError()
+        with patch("microscope_ocr.workers.lookup_datasheet", side_effect=cancellable), \
+             patch("microscope_ocr.app.QDesktopServices.openUrl", return_value=True) as opened:
+            self.window.search_datasheet()
+            self.window.cancel_analysis()
+            self.assertTrue(wait_until(lambda: self.tools.pdf_button.isEnabled()))
+            opened.assert_not_called()
+
+    def test_opening_adjustments_on_live_feed_does_not_start_auto_analysis(self):
+        from PyQt6.QtWidgets import QDialog
+        self.window.save_preferences({"auto_analyze_capture": True})
+        self.window.latest_frame = sample_result().original
+        self.tools.tabs.setCurrentIndex(2)
+        with patch("microscope_ocr.app.ImageToolsDialog") as tools, patch.object(self.window.worker, "submit") as submit:
+            tools.return_value.exec.return_value = QDialog.DialogCode.Rejected
+            self.window.open_image_tools()
+            submit.assert_not_called()
         self.assertEqual(self.window.library.count(), 0)
-        self.assertTrue(self.window.open_button.isEnabled())
-        self.assertIn("test camera image failure", self.errors[0])
+
+    def test_selected_adjustments_receive_the_straightened_crop(self):
+        from PyQt6.QtWidgets import QDialog
+        entry = self.set_frame()
+        self.tools.angle.setValue(9)
+        with patch("microscope_ocr.app.ImageToolsDialog") as dialog:
+            dialog.return_value.exec.return_value = QDialog.DialogCode.Rejected
+            self.window.open_image_tools()
+        self.assertTrue(dialog.call_args.kwargs["manual_region"])
+        np.testing.assert_array_equal(dialog.call_args.args[0], entry.crop(self.tools.image))
+
+    def test_alldatasheet_direct_link_uses_the_selected_part(self):
+        self.ready_pdf()
+        with patch("microscope_ocr.app.QDesktopServices.openUrl", return_value=True) as opened:
+            self.tools.site_button.click()
+        self.assertEqual(opened.call_args.args[0].toString(), search_url("LM358"))
+        self.assertIsNone(self.window.datasheet_worker)
 
     def test_camera_worker_releases_device_on_stop(self):
         class Capture:
@@ -262,83 +443,6 @@ class DesktopTests(unittest.TestCase):
             self.assertTrue(worker.wait(2000))
         self.assertTrue(capture.released)
 
-    def test_batch_continues_after_failure_and_reports_totals(self):
-        from chip_pipeline import ROOT
-        with patch("microscope_ocr.workers.ScanEngine.analyze", side_effect=[RuntimeError("bad frame"), sample_result()]):
-            self.window.start_batch([ROOT / "images/img2.jpg", ROOT / "images/img4.jpg"])
-            self.assertTrue(wait_until(lambda: not self.window.batch_active and not self.window.busy))
-        self.assertEqual(self.window.library.count(), 1)
-        self.assertIn("1 image(s) failed", self.window.statusBar().currentMessage())
-        self.assertEqual(self.errors, [])
-
-    def prepare_datasheet_scan(self):
-        record = self.window.library.save(sample_result(), {})
-        self.window.show_scan(record["id"])
-        self.window.part.setText("LM358")
-        self.window.save_changes()
-        return record
-
-    def test_datasheet_button_downloads_attaches_and_opens_pdf(self):
-        record = self.prepare_datasheet_scan()
-        directory = self.window.library.root / "datasheets"
-        directory.mkdir()
-        pdf = directory / "LM358.pdf"
-        pdf.write_bytes(PDF)
-        result = DatasheetResult("LM358", pdf, "https://vendor.example/LM358.pdf", search_url("LM358"))
-        with patch("microscope_ocr.workers.lookup_datasheet", return_value=result) as lookup:
-            with patch("microscope_ocr.app.QDesktopServices.openUrl", return_value=True) as opened:
-                self.window.search_datasheet()
-                self.assertTrue(wait_until(lambda: opened.called and not self.window.datasheet_worker.isRunning()))
-                self.assertTrue(opened.call_args.args[0].isLocalFile())
-                self.assertEqual(opened.call_args.args[0].toLocalFile(), str(pdf))
-                self.assertTrue(self.window.open_pdf_button.isEnabled())
-                self.window.search_datasheet()  # Reopen an attached PDF without a new lookup.
-                self.assertEqual(lookup.call_count, 1)
-        self.assertIsNotNone(self.window.library.datasheet(record["id"], "LM358"))
-        self.window.part.setText("NE555")
-        self.assertFalse(self.window.open_pdf_button.isEnabled())
-
-    def test_no_pdf_opens_alldatasheet_and_keeps_find_button_usable(self):
-        self.prepare_datasheet_scan()
-        result = DatasheetResult("LM358", None, "", search_url("LM358"), message="No PDF found")
-        with patch("microscope_ocr.workers.lookup_datasheet", return_value=result):
-            with patch("microscope_ocr.app.QDesktopServices.openUrl", return_value=True) as opened:
-                self.window.search_datasheet()
-                self.assertTrue(wait_until(lambda: opened.called and not self.window.datasheet_worker.isRunning()))
-                self.assertEqual(opened.call_args.args[0].toString(), search_url("LM358"))
-        self.assertFalse(self.window.open_pdf_button.isEnabled())
-        self.assertTrue(self.window.search_datasheet_button.isEnabled())
-        self.assertEqual(self.errors, [])
-
-    def test_datasheet_failure_falls_back_using_the_requested_part(self):
-        from threading import Event
-        ready = Event()
-        self.prepare_datasheet_scan()
-        def failing(*args, **kwargs):
-            ready.wait(2)
-            raise OSError("disk is unavailable")
-        with patch("microscope_ocr.workers.lookup_datasheet", side_effect=failing):
-            with patch("microscope_ocr.app.QDesktopServices.openUrl", return_value=True) as opened:
-                self.window.search_datasheet()
-                self.window.part.setText("NE555")
-                ready.set()
-                self.assertTrue(wait_until(lambda: opened.called and not self.window.datasheet_worker.isRunning()))
-                self.assertEqual(opened.call_args.args[0].toString(), search_url("LM358"))
-
-    def test_cancelled_datasheet_does_not_open_a_browser(self):
-        self.prepare_datasheet_scan()
-        def cancellable(*args, **kwargs):
-            while not kwargs["cancelled"]():
-                sleep(0.01)
-            raise InterruptedError()
-        with patch("microscope_ocr.workers.lookup_datasheet", side_effect=cancellable):
-            with patch("microscope_ocr.app.QDesktopServices.openUrl", return_value=True) as opened:
-                self.window.search_datasheet()
-                self.window.cancel_analysis()
-                self.assertTrue(wait_until(lambda: not self.window.datasheet_worker.isRunning()
-                                          and self.window.search_datasheet_button.isEnabled()))
-                self.assertFalse(opened.called)
-                self.assertIn("cancelled", self.window.datasheet_status.text())
 
     def test_image_tools_have_live_previews_and_settings_survive_camera_dialog(self):
         values = {**self.window.preferences, "ocr_filter": "median", "auto_rotate": False}
@@ -358,93 +462,6 @@ class DesktopTests(unittest.TestCase):
         settings.close()
         dialog.close()
 
-    def test_capture_manual_auto_and_chip_detection_are_independent(self):
-        self.window.latest_frame = sample_result().original
-        with patch("microscope_ocr.workers.ScanEngine.locate", return_value=sample_detection()):
-            self.window.capture_frame()
-            self.assertTrue(wait_until(lambda: not self.window.busy))
-        self.assertFalse(self.window.busy)
-        self.assertEqual(self.window.library.count(), 0)
-        self.assertIn("MANUAL", self.window.capture_auto_button.text())
-        self.window.detection_button.click()
-        self.assertFalse(self.window.preferences["auto_crop"])
-        self.assertIn("Read full frame", self.window.analyze_button.text())
-        self.window.capture_auto_button.click()
-        with patch("microscope_ocr.workers.ScanEngine.analyze", return_value=sample_result()):
-            self.window.capture_frame()
-            self.assertTrue(wait_until(lambda: not self.window.busy))
-        details = self.window.library.details(self.window.current_id)
-        self.assertTrue(details["settings"]["auto_analyze_capture"])
-        self.assertFalse(details["settings"]["auto_crop"])
-
-    def test_manual_capture_shows_box_and_crop_without_running_ocr(self):
-        self.window.latest_frame = sample_result().original
-        with patch("microscope_ocr.workers.ScanEngine.locate", return_value=sample_detection()):
-            with patch("microscope_ocr.engine.recognize_text") as ocr:
-                self.window.capture_frame()
-                self.assertTrue(wait_until(lambda: not self.window.busy))
-                ocr.assert_not_called()
-        self.assertIsNotNone(self.window.detection_preview)
-        self.assertIsNotNone(self.window.crop_view.item)
-        self.assertIn("Chip found", self.window.result_status.text())
-        self.assertEqual(self.window.inspection_view.item.pixmap().toImage().pixelColor(20, 20).red(), 255)
-        self.assertEqual(self.window.library.count(), 0)
-
-    def test_auto_capture_displays_box_while_ocr_is_still_running(self):
-        from threading import Event
-        release = Event()
-        self.window.save_preferences({"auto_analyze_capture": True})
-        self.window.latest_frame = sample_result().original
-        def read(*args, **kwargs):
-            release.wait(5)
-            return sample_result().reading
-        with patch("microscope_ocr.workers.ScanEngine.locate", return_value=sample_detection()):
-            with patch("microscope_ocr.engine.recognize_text", side_effect=read):
-                try:
-                    self.window.capture_frame()
-                    self.assertTrue(wait_until(lambda: self.window.detection_preview is not None))
-                    self.assertTrue(self.window.busy)
-                    self.assertEqual(self.window.library.count(), 0)
-                    self.assertIn("Chip found", self.window.result_status.text())
-                    self.assertIsNotNone(self.window.crop_view.item)
-                finally:
-                    release.set()
-                self.assertTrue(wait_until(lambda: not self.window.busy))
-        self.assertEqual(self.window.library.count(), 1)
-
-    def test_missing_chip_pauses_auto_capture_without_silent_full_frame_ocr(self):
-        self.window.save_preferences({"auto_analyze_capture": True})
-        self.window.latest_frame = sample_result().original
-        with patch("microscope_ocr.workers.ScanEngine.locate", return_value=sample_detection(False)):
-            with patch("microscope_ocr.engine.recognize_text") as ocr:
-                self.window.capture_frame()
-                self.assertTrue(wait_until(lambda: not self.window.busy))
-                ocr.assert_not_called()
-        self.assertIn("NO CHIP FOUND", self.window.result_status.text())
-        self.assertEqual(self.window.library.count(), 0)
-        self.assertEqual(self.errors, [])
-
-    def test_analyze_live_frame_does_not_double_submit_with_auto_capture(self):
-        self.window.save_preferences({"auto_analyze_capture": True})
-        self.window.latest_frame = sample_result().original
-        self.window.tabs.setCurrentIndex(2)
-        with patch("microscope_ocr.workers.ScanEngine.analyze", return_value=sample_result()) as analyze:
-            self.window.analyze()
-            self.assertTrue(wait_until(lambda: not self.window.busy))
-        self.assertEqual(analyze.call_count, 1)
-        self.assertEqual(self.window.library.count(), 1)
-
-    def test_opening_adjustments_on_live_feed_does_not_start_auto_analysis(self):
-        from PyQt6.QtWidgets import QDialog
-        self.window.save_preferences({"auto_analyze_capture": True})
-        self.window.latest_frame = sample_result().original
-        self.window.tabs.setCurrentIndex(2)
-        with patch("microscope_ocr.app.ImageToolsDialog") as tools:
-            tools.return_value.exec.return_value = QDialog.DialogCode.Rejected
-            with patch.object(self.window, "analyze") as analyze:
-                self.window.open_image_tools()
-                analyze.assert_not_called()
-        self.assertEqual(self.window.library.count(), 0)
 
     def test_adjustment_tabs_explain_and_preview_the_active_target(self):
         dialog = ImageToolsDialog(sample_result().original, self.window.preferences, self.window)
@@ -467,22 +484,6 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(dialog.analyze_now)
         dialog.close()
 
-    def test_alldatasheet_link_opens_the_site_without_starting_lookup(self):
-        self.prepare_datasheet_scan()
-        with patch("microscope_ocr.app.QDesktopServices.openUrl", return_value=True) as opened:
-            with patch("microscope_ocr.workers.lookup_datasheet") as lookup:
-                self.window.alldatasheet_button.click()
-                lookup.assert_not_called()
-        self.assertEqual(opened.call_args.args[0].toString(), search_url("LM358"))
-
-    def test_selected_region_adjustments_start_on_text_and_bypass_mask_bars(self):
-        dialog = ImageToolsDialog(sample_result().original, self.window.preferences,
-                                  self.window, manual_region=True)
-        self.assertIs(dialog.previews.currentWidget(), dialog.processed)
-        self.assertFalse(dialog.auto_crop.isEnabled())
-        self.assertFalse(dialog.sliders[dialog.darkness].isEnabled())
-        self.assertIn("bypassed", dialog.mask_help.text())
-        dialog.close()
 
 
 class RealOCRTests(unittest.TestCase):

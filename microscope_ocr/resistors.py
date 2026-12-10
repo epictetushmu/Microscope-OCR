@@ -124,12 +124,16 @@ def classify_color(bgr) -> str:
         return "black"
     if s < 45:
         return "white" if v > 220 else "silver" if v > 155 else "gray"
-    if h < 10 or h >= 170:
-        return "brown" if v < 120 else "red"
-    if h < 24:
-        return "brown" if v < 145 else "gold" if h >= 17 and v < 210 else "orange"
+    if 159 <= h < 176:
+        return "violet"
+    if h < 8 or h >= 176:
+        return "brown" if v < 113 else "red"
+    if h < 22:
+        if h >= 13 and s <= 170:
+            return "gold"
+        return "brown" if v < 135 else "orange"
     if h < 36:
-        return "gold" if v < 210 else "yellow"
+        return "gold" if v < 210 and s < 185 else "yellow"
     if h < 86:
         return "green"
     if h < 130:
@@ -180,13 +184,20 @@ def suggest_bands(crop, count=4, angle=0) -> BandSuggestion:
     keys, counts = np.unique(bins, axis=0, return_counts=True)
     body = np.median(central[np.all(bins == keys[counts.argmax()], axis=1)], axis=0)
     distance = np.linalg.norm(lab - body, axis=1)
-    selected = (distance > 35).astype(np.uint8)
-    selected[:max(1, int(w * .025))] = selected[int(w * .975):] = 0
-    selected = cv2.morphologyEx(selected[None, :], cv2.MORPH_CLOSE,
-                                 np.ones((1, max(1, int(w * .008))), np.uint8))[0]
-    edges = np.diff(np.pad(selected.astype(int), (1, 1)))
-    spans = [(int(a), int(b)) for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))
-             if max(2, w * .009) <= b - a <= w * .20]
+    margin = max(1, int(w * .025))
+    kernel = np.ones((1, max(1, int(w * .008))), np.uint8)
+    spans = []
+    for threshold in (35, 30, 25, 20, 17):
+        selected = (distance > threshold).astype(np.uint8)
+        selected[:margin] = selected[-margin:] = 0
+        selected = cv2.morphologyEx(selected[None, :], cv2.MORPH_CLOSE, kernel)[0]
+        edges = np.diff(np.pad(selected.astype(int), (1, 1)))
+        candidates = [(int(a), int(b)) for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))
+                      if margin < a < b < w - margin and max(2, w * .009) <= b - a <= w * .20]
+        if not spans or abs(len(candidates) - count) < abs(len(spans) - count):
+            spans = candidates
+        if len(spans) == count:
+            break
     colors = [classify_color(np.median(profile[a:b], axis=0).astype(np.uint8)) for a, b in spans]
     # A bright neutral significant band represents gray/white, rather than metal.
     if len(colors) == count:
@@ -268,6 +279,19 @@ def smd_text_crop(crop):
     return image, initial_rotation
 
 
+def remove_smd_edge_glare(binary):
+    """Keep inner glyphs and remove long contrast strips touching box edges."""
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(255 - binary)
+    h, w = binary.shape
+    clean = binary.copy()
+    for index, (x, y, width, height, _) in enumerate(stats[1:], 1):
+        horizontal = (y == 0 or y + height == h) and width > .45 * w
+        vertical = (x == 0 or x + width == w) and height > .6 * h
+        if horizontal or vertical:
+            clean[labels == index] = 255
+    return clean
+
+
 def read_smd_marking(crop, settings=None, *, cancelled=lambda: False, progress=lambda message: None):
     """OCR short numeric markings, which the chip part-number ranker excludes."""
     if not shutil.which("tesseract"):
@@ -280,13 +304,16 @@ def read_smd_marking(crop, settings=None, *, cancelled=lambda: False, progress=l
     settings = settings or {}
     surface, initial_rotation = smd_text_crop(crop)
     gray = prepare_gray(surface, settings)
-    scale = min(4.0, max(1.0, 100 / min(gray.shape)), 1400 / max(gray.shape))
-    gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+    binary = remove_smd_edge_glare(cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1])
+    scale = min(4.0, 135 / min(gray.shape), 1400 / max(gray.shape))
+    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+    gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=interpolation)
+    binary = cv2.resize(binary, None, fx=scale, fy=scale, interpolation=interpolation)
     readings = []
     raw = []
-    for turns in range(4):
-        progress(f"Reading SMD code · orientation {turns + 1}/4")
+    orientations = range(4) if settings.get("auto_rotate", True) else range(1)
+    for turns in orientations:
+        progress(f"Reading SMD code · orientation {turns + 1}/{len(orientations)}")
         for variant, pixels in (("Grayscale", gray), ("Threshold", binary)):
             for psm in (7, 8):
                 if cancelled():

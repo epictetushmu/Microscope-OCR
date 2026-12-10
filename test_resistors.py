@@ -13,13 +13,11 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import QPointF, QTimer, Qt
-from PyQt6.QtTest import QTest
 
 from microscope_ocr.app import MainWindow, create_application
 from microscope_ocr.resistors import (
     COLOR_HEX, E96, decode_bands, decode_smd, format_resistance,
-    make_resistor_scan, read_smd_marking, resistor_overlay, smd_text_crop, suggest_bands,
+    make_resistor_scan, read_smd_marking, remove_smd_edge_glare, resistor_overlay, smd_text_crop, suggest_bands,
 )
 from microscope_ocr.resistor_tools import ResistorToolsDialog
 from microscope_ocr.storage import ScanLibrary
@@ -121,6 +119,16 @@ class ResistorImageTests(unittest.TestCase):
         suggestion = suggest_bands(np.full((100, 400, 3), 130, np.uint8))
         self.assertEqual(suggestion.colors, [])
         self.assertIn("expected 4", suggestion.message)
+
+    def test_edge_glare_cleanup_preserves_inner_glyphs(self):
+        threshold = np.full((100, 240), 255, np.uint8)
+        threshold[:5, :200] = 0
+        threshold[20:, :8] = 0
+        threshold[25:85, 100:120] = 0
+        clean = remove_smd_edge_glare(threshold)
+        self.assertTrue(np.all(clean[:5] == 255))
+        self.assertTrue(np.all(clean[:, :8] == 255))
+        np.testing.assert_array_equal(clean[25:85, 100:120], threshold[25:85, 100:120])
 
     def test_overlay_metadata_and_export_survive_library_reopen(self):
         image, roi = resistor_photo()
@@ -242,88 +250,22 @@ class ResistorDesktopTests(unittest.TestCase):
         finally:
             dialog.close()
 
-    def test_capture_in_resistor_mode_arms_box_without_starting_chip_detection(self):
-        with TemporaryDirectory() as temporary:
-            window = MainWindow(temporary)
-            try:
-                window.inspection_mode.setCurrentIndex(1)
-                window.preferences["auto_analyze_capture"] = True
-                window.latest_frame = resistor_photo()[0]
-                with patch.object(window.worker, "submit") as submit:
-                    window.capture_frame()
-                    submit.assert_not_called()
-                self.assertTrue(window.region_button.isChecked())
-                self.assertTrue(window.inspection_view.selecting)
-                self.assertFalse(window.detection_button.isEnabled())
-                self.assertIn("THT", window.capture_hint.text())
-            finally:
-                window.close()
-                self.assertTrue(wait_until(lambda: not window.worker.isRunning()))
-
-    def test_drawing_box_opens_decoder_and_confirmation_saves_overlay(self):
+    def test_manual_capture_can_be_boxed_as_a_resistor_without_chip_detection(self):
         with TemporaryDirectory() as temporary:
             window = MainWindow(temporary)
             window.show()
-            errors = []
             try:
-                window.inspection_mode.setCurrentIndex(1)
-                image, roi = resistor_photo()
-                window.set_source(image, "resistor.png")
-                APP.processEvents()
-                def confirm_dialog():
-                    dialog = window.resistor_dialog
-                    if dialog is None:
-                        QTimer.singleShot(20, confirm_dialog)
-                        return
-                    try:
-                        dialog.detect_colors()
-                        if dialog.value is None:
-                            raise AssertionError(dialog.calculation.text())
-                        dialog.confirm()
-                    except Exception as error:
-                        errors.append(str(error))
-                        dialog.reject()
-                QTimer.singleShot(100, confirm_dialog)
-                view = window.inspection_view
-                start = view.mapFromScene(QPointF(roi[0], roi[1]))
-                end = view.mapFromScene(QPointF(roi[2], roi[3]))
-                QTest.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=start)
-                QTest.mouseMove(view.viewport(), end, delay=20)
-                QTest.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=end)
-                self.assertTrue(wait_until(lambda: window.library.count() == 1 or bool(errors)))
-                self.assertEqual(errors, [])
-                self.assertEqual(window.part.text(), "4.7 kΩ")
-                self.assertEqual(window.part_heading.text(), "RESISTANCE")
-                self.assertTrue(window.part.isReadOnly())
-                self.assertIn("THT resistor", window.result_status.text())
-                self.assertFalse(window.search_datasheet_button.isEnabled())
-                self.assertFalse(window.busy)
-                self.assertIsNone(window.resistor_dialog)
-                first_id = window.current_id
-                window.notes.setPlainText("Board reference R12")
-                window.save_changes()
-                def edit_dialog():
-                    dialog = window.resistor_dialog
-                    if dialog is None:
-                        QTimer.singleShot(20, edit_dialog)
-                        return
-                    try:
-                        dialog.set_colors(["brown", "black", "red", "gold"])
-                        dialog.confirm()
-                    except Exception as error:
-                        errors.append(str(error))
-                        dialog.reject()
-                QTimer.singleShot(100, edit_dialog)
-                window.edit_resistor_button.click()
-                self.assertEqual(errors, [])
-                self.assertEqual(window.library.count(), 2)
-                self.assertNotEqual(window.current_id, first_id)
-                self.assertEqual(window.part.text(), "1 kΩ")
-                self.assertEqual(window.notes.toPlainText(), "Board reference R12")
-                self.assertEqual(window.library.details(first_id)["segmentation"]["resistor"]["ohms"], 4700)
-                self.assertEqual(window.library.details(window.current_id)["segmentation"]["resistor"]["ohms"], 1000)
-                self.assertEqual(window.history.currentItem().data(Qt.ItemDataRole.UserRole), window.current_id)
+                window.save_preferences({"auto_crop": False, "component_kind": "THT"})
+                window.latest_frame = resistor_photo()[0]
+                with patch.object(window.worker, "submit") as submit:
+                    self.assertTrue(window.capture_frame())
+                    submit.assert_not_called()
+                window.begin_add_kind("THT")
+                self.assertTrue(window.workspace.canvas.adding)
+                self.assertEqual(window.workspace.tabs.currentIndex(), 0)
+                self.assertEqual(window.workspace.new_kind, "THT")
             finally:
+                window.workspace.dirty = False
                 window.close()
                 self.assertTrue(wait_until(lambda: not window.worker.isRunning()))
 

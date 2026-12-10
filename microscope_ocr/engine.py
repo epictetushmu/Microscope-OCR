@@ -46,6 +46,7 @@ class ScanResult:
     elapsed: float
     mask: np.ndarray | None = None
     metadata: dict = field(default_factory=dict)
+    artifacts: dict = field(default_factory=dict)
 
 
 @dataclass

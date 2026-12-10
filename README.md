@@ -1,281 +1,149 @@
 # Microscope OCR
 
-A local desktop workspace for capturing microscope images, reading component
-markings, decoding resistor values, and keeping a searchable inspection library. It combines neural
-segmentation, OpenCV crop refinement, and Tesseract OCR. Earlier experimental
-scripts remain available alongside the main application.
+A local desktop workbench for inspecting electronic components. Capture a
+microscope frame or open a photo, box the parts you want to inspect, and keep the
+readings, crops, notes, and datasheets together.
 
-![Microscope OCR desktop showing a component inspection, chip crop, saved scans, and editable readings](docs/screenshots/01-inspection.png)
+![Microscope OCR showing a confirmed SN74LS08N chip, its editable marking, and the straightened crop](docs/screenshots/23-chip-review.png)
 
-## Desktop application
+## Open the workbench
 
 ```bash
 ./run.sh
 ```
 
-To add **Microscope OCR** to your Linux application menu:
+See [Setup](#setup) for a fresh machine. To add the app to your Linux application menu,
+run `.venv/bin/python install-desktop.py`. The launcher uses this checkout's
+virtual environment and can start from any directory.
 
 ```bash
-.venv/bin/python install-desktop.py
+./run.sh --image images/img2.jpg
+./run.sh --data-dir /path/to/inspection-library
 ```
 
-The launcher uses this checkout's `.venv` and does not depend on the terminal's
-working directory. Keep the checkout in place, or rerun the installer after moving
-it. On a fresh machine, follow Setup below first.
+## Inspect a frame
 
-### Daily workflow
+1. **Open** a photo (`Ctrl+O`) or use **Camera** to connect your microscope.
+   Choose the device and resolution in **Settings**. **Capture** (`Space`) freezes
+   a frame. The **Live** tab keeps the camera feed available.
+2. **Add a box** with `R` or the button in the toolbar. Its dropdown sets the type
+   for the next box. The inspector lets you change a selected box's type.
 
-1. **Open image** (`Ctrl+O`), drop a photo into the window, or **Connect microscope**.
-   Choose the USB camera device and requested resolution in **Settings**.
-2. Focus the marking in the live feed. **Capture frame** (`Space`) freezes a still
-   for inspection; the live feed remains available in its own tab. The two visible
-   switches below the capture button control what happens next:
-
-   | Switch | Enabled | Disabled |
+   | Type | What Read does | What to check |
    | --- | --- | --- |
-   | **After capture** | **AUTO**: show the detected box and crop, then read the marking. | **MANUAL**: show the box and crop, then pause before OCR; F5 reads the marking. |
-   | **Find chip** | **ON**: detect and crop a chip on capture, including in MANUAL mode. | **OFF**: read the full captured frame. A drawn region still takes priority. |
+   | **IC** | Runs Tesseract on the marking crop | Review the suggested part number and edit the marking. |
+   | **THT** | Suggests resistor color bands | Choose 3–6 bands, correct each color, and reverse the band order if needed. |
+   | **SMD** | Runs OCR for short resistor codes | Review or type the code. The app decodes 3- and 4-digit, R-decimal, EIA-96, and zero-ohm markings. |
 
-3. **Detect + read** (`F5`) locates a chip and reads its marking. Or **Select region**
-   (`R`), drag a box around a marking, then analyze that region directly. Disable
-   automatic cropping in Settings for photographs that are already cropped.
-4. Review the straightened crop and the OCR input. Correct the editable markings,
-   confirm the part number, and add notes. Original OCR is retained separately.
-5. **Find PDF** downloads a datasheet for the reviewed part number and opens it in
-   your PDF viewer. **Open PDF** reopens the saved copy. If no PDF can be retrieved,
-   the app opens the matching AllDataSheet document page, or its part search if
-   no matching entry could be read. **Open AllDataSheet directly** opens the site
-   immediately without waiting for a PDF download.
-   **Export inspection** saves images, attached PDFs, and JSON; **Export library CSV** exports
-   your notes and corrected readings for a spreadsheet.
+3. Select a box on the image or in the component list. Drag its body to move it,
+   a square corner to resize it, or the round handle to rotate it. Hold **Shift**
+   to snap rotation to 15°. The angle field in the inspector accepts a precise
+   value. The **Crop** tab shows the straightened selection.
+4. **Read** (`F5`) reads the selected crop. **Read pending boxes** in the Read
+   dropdown queues every unconfirmed box. Use **Confirm** after reviewing the
+   result, or **Mark unread** for an unfinished part. Editing the input clears
+   confirmation. Moving, rotating, or resizing a box also clears its old reading.
+5. Add a name or board notes with **Notes**. **Save** (`Ctrl+S`) saves everything
+   on the image, including unread boxes. Reopen the inspection from the library
+   to continue. Changes to a saved inspection create a new revision in the library.
 
-Every completed inspection saves automatically. Edits save after a short pause
-and before navigating away. Use the searchable library to return to an earlier
-inspection. Repeated scans have distinct IDs and do not replace earlier images.
-Scroll to zoom; drag to pan; use **Fit** or **100%** to change the view. Escape
-cancels analysis. Single-letter camera/region shortcuts are disabled while typing.
+The main controls stay in place as you select different component types.
+**Library** collapses the search panel and **Hide list** gives the image more height.
+Scroll to zoom and drag empty space to pan. **Fit** restores the whole frame.
+Delete removes the selected box when the canvas has focus.
 
-Open multiple images or use **File → Analyze folder** to process a batch. Analysis
-and camera capture run outside the GUI thread. If automatic detection finds no
-boundary, the app pauses with **NO CHIP FOUND** before OCR and saves no inspection.
-Draw a region, adjust the mask, or switch **Find chip OFF** to read the full frame.
-The strongest automatic candidate is analyzed per scan.
+The band and chip-code calculations use the [Vishay color chart](https://www.vishay.com/docs/20143/colorcod.pdf)
+and [Yageo SMD marking guide](https://yageogroup.com/content/Resource%20Library/Product%20Guide-Catalog/yageo_PYu-R_Marking_3_19050818_924.pdf).
+The resistor inspector displays tolerance when the color code includes it.
 
-### Resistor mode: THT color bands and SMD codes
+### Capture switches
 
-1. Select **Resistor · box to decode** in the sidebar's **Inspection mode** selector.
-2. Open a photo or capture a frame. Draw a tight box around the resistor **body**,
-   excluding leads and nearby components. Releasing the box opens the decoder.
-   **R** starts another selection; **F5** reopens the current selection.
-3. Choose **THT · color bands** or **SMD · printed code** in the tool:
-   - **THT** suggests colors from the selected body. Choose 3, 4, 5, or 6 bands;
-     check each color, reverse the reading order if needed, and correct colors
-     using the labeled dropdowns. Vertical bodies rotate automatically; the angle
-     control helps straighten diagonal parts. Three bands assume ±20%; four/five
-     include tolerance; six also show the temperature coefficient.
-   - **SMD** runs OCR specifically for short resistor markings. Review its
-     alternatives or type the marking directly. Supported formats include `472`
-     (4.7 kΩ), `1001` (1 kΩ), `4R7` (4.7 Ω), `R100` (100 mΩ), EIA-96 `01C`
-     (10 kΩ), and zero-ohm jumpers. The calculation is displayed beside the image.
-4. **Confirm value · overlay + save** puts the type and value over the selected
-   resistor and saves the inspection. The library and export retain the original
-   image, annotated image, crop, inputs, numeric ohms, tolerance when available,
-   and calculation. **Edit resistor decoding** restores the confirmed inputs;
-   saving a correction creates a new inspection and keeps the earlier record.
-
-THT color detection is a lighting-sensitive suggestion, not a trained resistor
-classifier. Verify gold/silver, brown, band count, and direction before confirming.
-The operator chooses THT or SMD. SMD tolerance is not inferred from a value marking;
-unmarked resistors and manufacturer-specific codes need another source. Resistor
-mode uses your box and does not run chip segmentation or full-frame batch OCR.
-Chip mode and its capture switches remain available in the mode selector.
-
-Calculations follow [Vishay's color-code chart](https://www.vishay.com/docs/20143/colorcod.pdf)
-and the [Yageo marking guide, including its EIA-96 table](https://yageogroup.com/content/Resource%20Library/Product%20Guide-Catalog/yageo_PYu-R_Marking_3_19050818_924.pdf).
-Sixth-band temperature coefficient conventions can depend on the resistor family.
-
-| THT band review | SMD code review |
+| Control | Behavior |
 | --- | --- |
-| [![THT resistor decoder with detected bands, editable colors, and resistance calculation](docs/screenshots/17-resistor-tht.png)](docs/screenshots/17-resistor-tht.png) | [![SMD resistor decoder showing a short numeric OCR reading and its calculated value overlay](docs/screenshots/18-resistor-smd.png)](docs/screenshots/18-resistor-smd.png) |
+| **Find chip ON** | Capture finds a likely chip body and displays the editable box and crop. |
+| **Find chip OFF** | Capture freezes the image for manual boxes. Read on an unboxed image uses the full frame. |
+| **After capture MANUAL** | Review the detected box. F5 reads the crop already on screen. |
+| **After capture AUTO** | Proceed from the captured box to OCR and save a draft with the suggestion. |
 
-[![Saved resistor inspection with value overlay and the resistor mode selector](docs/screenshots/19-resistor-overlay.png)](docs/screenshots/19-resistor-overlay.png)
+**Find chip in frame** in the Read menu runs detection again when you want a
+fresh automatic box. When detection misses, the app leaves the frame available
+for a hand-drawn box or a mask adjustment. The detector proposes the strongest
+chip candidate. Add other chips or resistors manually on the same frame.
 
-These resistor screenshots use explicitly **illustrative, generated test images**,
-not microscope photographs or evidence of real-world recognition accuracy.
-Regenerate them without a camera or model download:
-
-```bash
-.venv/bin/python scripts/capture_resistors.py
-```
-
-### Image tools: the earlier experiments, integrated
-
-Open **Adjust image / mask** (`Ctrl+I`) for the histogram and preprocessing controls that
-previously lived in separate Tkinter scripts:
-
-- **Chip mask** contains only detection and selection controls. Each bar has a
-  numeric value, labeled ends, and an explanation. The green overlay updates as
-  you drag; the black/white view shows included versus ignored pixels.
-- **Text image** contains brightness, contrast, noise removal, and text polarity.
-  These change the OCR input, not which pixels the chip mask selects. Choosing a
-  preview automatically shows the matching controls.
-- **Apply changes** keeps your adjustments for F5; **Apply + analyze now** saves
-  them and starts processing immediately. A selected region opens directly on
-  the text controls, with mask bars disabled because detection is bypassed.
-
-- **Segmentation + dark/gray refinement** is the default. A plausible color mask
-  can refine the neural package mask; it is rejected if it removes most of the
-  package. If segmentation finds no boundary, the color mask is tried. If neither
-  finds a chip, the desktop app pauses so you can select a region or adjust the mask.
-- **Segmentation only** keeps the neural mask; **Dark/gray mask only** locates a
-  likely package without loading a neural model.
-- Adjust the darkness threshold, neutral-gray channel difference, and gray
-  intensity ceiling against a live mask preview. The ceiling helps exclude white
-  backgrounds and bright leads. The histogram shows intensity statistics and peak.
-- Adjust the **Brightness** and **Contrast** bars, choose **median**, **mean**, or **bilateral** filtering, set a 3/5/7-pixel kernel,
-  and control light-on-dark inversion. Filtering is optional: blurring can erase
-  tiny markings.
-- Enable an **adaptive threshold** OCR variant or an **uppercase/digits** character
-  restriction. Turn off automatic rotation to read a crop in the shown orientation.
-
-Apply changes, then use F5 or **Apply + analyze now**. The original photograph is retained;
-each scan records the settings used. The shared dark/gray calculation also fixes
-unsigned channel-subtraction overflow in the earlier histogram tool.
-
-| Histogram and package mask | OCR filtering and polarity |
+| Chip box before OCR | Multiple parts and a rotated SMD crop |
 | --- | --- |
-| [![Image tools showing adjustable dark and gray thresholds, histogram, and mask preview](docs/screenshots/14-image-tools-mask.png)](docs/screenshots/14-image-tools-mask.png) | [![Image tools showing a median filter, adaptive thresholding, and OCR preview](docs/screenshots/16-image-tools-ocr.png)](docs/screenshots/16-image-tools-ocr.png) |
+| [![Captured chip box and crop displayed before reading](docs/screenshots/22-chip-box-ready.png)](docs/screenshots/22-chip-box-ready.png) | [![Mixed IC, THT, and SMD selections in one saved draft](docs/screenshots/20-multiple-resistors.png)](docs/screenshots/20-multiple-resistors.png) |
 
-### Datasheets: PDF first, browser fallback
+[![THT band controls, straightened crop, and visible Confirm button at laptop size](docs/screenshots/21-rotated-tht-box.png)](docs/screenshots/21-rotated-tht-box.png)
 
-**Find PDF** starts directly on **AllDataSheet**, ranks matching part entries, and
-follows the document's PDF/view/download links and embedded PDF.js file URL.
-It also follows a linked latest manufacturer document and can try exact-part
-manufacturer PDF routes if the site cannot serve the file. It downloads PDF bytes
-instead of saving HTML pages with a `.pdf` extension, records the source URL, and
-keeps a local cache. Redirects, request timeouts, a lookup time budget, and a 25 MB
-download limit keep failed requests bounded. A search challenge or inaccessible
-document is treated as unavailable; the app does not bypass access controls.
+The chip view uses a bundled photograph. The mixed view uses a test composition
+with a bundled chip photograph and generated resistor examples. Both examples
+show the actual desktop app at 1366 × 768.
 
-If the lookup cannot retrieve a PDF, it opens the matching AllDataSheet document
-page directly. If the site's browser verification prevented reading any entries,
-it opens AllDataSheet's search for the entered part. There is no DuckDuckGo step.
-There is no API key or account requirement. **Escape** also cancels a running
-lookup. A saved PDF remains available offline, is linked to the part number that
-was searched, and is included when that inspection is exported. Changing the part
-field does not silently reuse the previous part's attachment.
+### Image adjustments
 
-Check the document's manufacturer, family, and package. A downloadable candidate
-does not verify a part match, and the app does not silently remove package suffixes
-from the entered part number. In the example below, the user explicitly searched
-for the **SN74LS08** family; the photographed package is marked **SN74LS08N**.
+**Image tools** (`Ctrl+I`) opens the preview for the selected crop. The text
+controls include brightness, contrast, noise filtering, polarity, adaptive
+threshold, and rotation. **Inspect → Adjust chip mask** opens the full frame with
+the dark/gray mask controls. **Apply + analyze now** processes the new settings.
 
-![Inspection with a downloaded manufacturer datasheet attached and Open PDF enabled](docs/screenshots/15-saved-datasheet.png)
+[![Chip mask thresholds and their live pixel overlay](docs/screenshots/24-workbench-mask-tools.png)](docs/screenshots/24-workbench-mask-tools.png)
+[![Text image settings with the OCR input preview](docs/screenshots/25-workbench-text-tools.png)](docs/screenshots/25-workbench-text-tools.png)
 
-The legacy command-line entry point uses the same downloader:
-
-```bash
-.venv/bin/python datasheet-scraper.py LM358
-.venv/bin/python datasheet-scraper.py SN74LS08 --output outputs/datasheets
-```
-
-### A visual tour
-
-These are captures of the actual application using the bundled sample photos in
-a temporary library. The part number and example notes were reviewed for the
-screenshots; the raw OCR is preserved. The camera view is shown disconnected.
-Click any screenshot to open the full-size image.
-
-| Original image | OCR input |
+| Camera and model settings | Live tab |
 | --- | --- |
-| [![Original photograph in the app, before segmentation overlays](docs/screenshots/02-original-image.png)](docs/screenshots/02-original-image.png) | [![OCR input tab showing the processed crop used to read the marking](docs/screenshots/03-ocr-input.png)](docs/screenshots/03-ocr-input.png) |
-| The **Original** tab keeps the source photograph available for comparison. | **OCR input** shows the processed image used for the selected reading. |
+| [![Camera, resolution, segmentation, and compute settings](docs/screenshots/26-workbench-settings.png)](docs/screenshots/26-workbench-settings.png) | [![Live tab with the camera disconnected](docs/screenshots/27-workbench-live.png)](docs/screenshots/27-workbench-live.png) |
 
-| Inspection notes | Searchable scan library |
-| --- | --- |
-| [![Notes tab containing example inspection notes beside the component photograph](docs/screenshots/04-inspection-notes.png)](docs/screenshots/04-inspection-notes.png) | [![Scan library filtered by the reviewed A3958SLB part number](docs/screenshots/05-library-search.png)](docs/screenshots/05-library-search.png) |
-| Keep board references, observations, and measurements with each scan. These notes are illustrative. | Search saved part numbers, markings, source names, and notes. |
+### Datasheets and export
 
-| Manual region selection | Camera workspace |
-| --- | --- |
-| [![A selection box drawn around the markings on an IC package](docs/screenshots/06-manual-region.png)](docs/screenshots/06-manual-region.png) | [![Live camera tab with capture controls, shown with no camera connected](docs/screenshots/07-camera-workspace.png)](docs/screenshots/07-camera-workspace.png) |
-| Press **R**, draw a box, then **F5** to read that region directly. | Connect a camera, focus the marking, then capture with **Space**. No live microscope feed is pictured here. |
+Select a confirmed IC and click **Find PDF**. The app checks AllDataSheet first
+and follows links for the matching part. If a PDF can be fetched, it opens and is
+saved with that component and part number. Direct manufacturer PDFs can also be
+used when the site cannot serve the file. The browser fallback opens the matching
+AllDataSheet page when available or its search for the selected part. The
+**AllDataSheet ↗** button opens the site directly.
 
-| Camera and recognition settings | Original OCR reading |
-| --- | --- |
-| [![Settings dialog with camera device, resolution, crop, segmentation model, confidence, and compute controls](docs/screenshots/08-settings.png)](docs/screenshots/08-settings.png) | [![Raw reading dialog displaying the unedited OCR text from the sample inspection](docs/screenshots/09-raw-ocr-reading.png)](docs/screenshots/09-raw-ocr-reading.png) |
-| Configure the camera and recognition preferences for your workbench. | **Raw reading** retains the original result separately from your corrections. |
-
-### From photograph to saved crop
-
-The following images are actual saved artifacts from the same sample inspection.
-The green tint is the segmentation mask, the blue outline is the outer rectangle,
-and the red outline marks the crop used for OCR.
-
-| Source photograph | Segmentation and geometry |
-| --- | --- |
-| [![Source circuit-board photograph with a surface-mounted A3958SLB chip](docs/screenshots/10-source-photo.png)](docs/screenshots/10-source-photo.png) | [![Detected chip mask and the outer and inner rectangles overlaid on the photograph](docs/screenshots/11-segmentation-overlay.png)](docs/screenshots/11-segmentation-overlay.png) |
-
-| Component mask | Straightened crop |
-| --- | --- |
-| [![Binary mask separating the detected package body from the circuit board](docs/screenshots/12-component-mask.png)](docs/screenshots/12-component-mask.png) | [![Straightened close-up of the chip markings, with surrounding circuitry excluded](docs/screenshots/13-straightened-crop.png)](docs/screenshots/13-straightened-crop.png) |
-
-**Export inspection** bundles the images with the latest corrected part number,
-markings, notes, original OCR, and recognition metadata:
+**Export** saves the current inspection to a folder. A draft can be exported
+with its review states intact.
 
 ```text
-A3958SLB-<scan-id>/
+inspection-<id>/
 ├── original.png
 ├── annotated.png
-├── crop.png
-├── ocr-input.png
-├── mask.png          # When automatic segmentation found a component
-├── datasheets/       # Downloaded PDFs, when attached to the inspection
+├── components.csv
+├── components/
+│   ├── U1-crop.png
+│   ├── U1-ocr.png
+│   └── R1-crop.png
+├── datasheets/           # PDFs saved for components in this inspection
 └── results.json
 ```
 
-To regenerate the screenshots from the bundled samples:
+The component CSV contains one row per box with its type, review status, reading,
+angle, and paths to the available artifacts. **File → Export library CSV**
+exports the index of saved inspections. Earlier chip and resistor scans open
+in the same workbench. **File → Analyze image folder** is available for batch
+chip OCR.
+
+Automatic chip selections also keep their original segmentation masks in the
+inspection and export. The **Mask** tab shows the one for the selected box.
+
+### Local data and screenshots
+
+The default library is `$XDG_DATA_HOME/microscope-ocr`, or
+`~/.local/share/microscope-ocr`. Back up this directory to preserve the SQLite
+index, original images, per-component crops, saved PDFs, and preferences.
+**File → Open library folder** opens it.
+
+Regenerate the current screenshots with a temporary library:
 
 ```bash
 .venv/bin/python scripts/capture_readme.py
+.venv/bin/python scripts/capture_resistor_board.py
 ```
 
-This uses a temporary library and does not open a camera or change your saved
-inspections. Tesseract and the app dependencies must be installed; model weights
-download on first use if needed. The PDF example queries the public SN74LS08
-datasheet; if its source is unavailable, an existing PDF screenshot is retained.
-
-### Local data and backups
-
-The default workspace is `$XDG_DATA_HOME/microscope-ocr`, or
-`~/.local/share/microscope-ocr`. It contains:
-
-- `library.sqlite3`: scan index, corrected part numbers, markings, and notes.
-- `datasheets/`: downloaded PDFs and source/checksum cache metadata. Attachment
-  links are stored in the library database.
-- `scans/<id>/`: untouched original, annotation, oriented crop, OCR input, optional
-  mask, and raw scan metadata.
-- `settings.json`, `window.ini`: recognition/camera preferences and window layout.
-- `app.log`: rotating diagnostic log.
-
-**File → Open library folder** opens this location. Close the app and back up the
-whole directory to preserve the index and images together. Exported JSON merges
-the latest corrections with the original raw reading. The workspace stays on your
-computer. An explicit **Find PDF** request contacts public manufacturer/search
-sites for the entered part number; notes and source photos are not sent. First use
-of a model may download public weights.
-
-Use a separate workspace or open a photo at startup:
-
-```bash
-./run.sh --data-dir /path/to/inspection-library
-./run.sh --image images/img2.jpg
-```
-
-The automated checks exercise persistence, exports, cancellation, camera cleanup,
-UI editing, and OCR on synthetic text. A real USB microscope still needs checking
-on the user's device. Engraving, glare, focus, and ambiguous letters/digits affect
-OCR; suggestions do not verify a component's identity.
+The desktop uses PyQt6 widgets and bundled [Lucide icons](assets/lucide/LICENSE).
+Both the app and the icon assets run from the checkout.
 
 ## Current pipeline
 
@@ -415,6 +283,7 @@ the example. Its **Custom trained YOLO** mode needs your own model path.
 | `microscope_ocr/processing.py`, `image_tools.py` | Shared masking/filtering functions and the integrated histogram/preview dialog. |
 | `microscope_ocr/datasheets.py` | AllDataSheet-first discovery, PDF/viewer link following, download validation, and caching. |
 | `microscope_ocr/resistors.py`, `resistor_tools.py` | THT band suggestions, resistor value calculations, short-code SMD OCR, overlay, and review tool. |
+| `microscope_ocr/resistor_board.py`, `inspection_canvas.py`, `inspection_workspace.py` | Rotated component selections, the inspector, and mixed inspection records. |
 | `images/`, `images/Tests/` | Sample component photographs and earlier preprocessing test images. |
 | `docs/screenshots/`, `scripts/capture_readme.py` | README screenshots, saved sample artifacts, and the capture script. |
 
@@ -427,16 +296,29 @@ the current Qt inspection workspace.
 Run the geometry, desktop, persistence, and OCR regression checks:
 
 ```bash
-QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest -v test_chip_pipeline test_desktop test_processing test_datasheets test_resistors
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest -v test_chip_pipeline test_desktop test_processing test_datasheets test_resistors test_resistor_board
 ```
 
-These verify geometry, masking, filtering, desktop workflows, persistence, PDF
-discovery/download/caching, exports, browser fallback, resistor reference values,
-band suggestions, SMD OCR, and the box-to-overlay workflow. Network behavior is
-mocked in unit tests; manual live checks retrieved TI PDFs for LM358 and SN74LS08.
-They do not measure real-world detection
-accuracy. The sample photographs are a small manual smoke test, not a labeled
-validation dataset.
+These checks cover rotated-box editing, draft recovery, stale OCR rejection,
+per-component PDF attachment, and mixed inspection export, along with the
+geometry and decoding tests.
+
+A local CPU smoke test produced the first chip box in about eight seconds on a
+cold start. On that sample, F5 read the displayed crop without a second detector
+pass. The two readable bundled chip samples suggested `SN74LS08N` and
+`A3958SLB` first after ranking exact agreement across OCR passes. An older
+low-contrast chip image returned no suggestion.
+
+On a tightly boxed [photo of a 4.7 kΩ SMD resistor](https://commons.wikimedia.org/wiki/File:4.7_kiloohm_SMD_0603_resistor.jpg),
+edge glare cleanup moved `472` to the first suggestion. A
+[photo containing four banded resistors](https://commons.wikimedia.org/wiki/File:Resistors_color_code.jpg)
+produced the correct 22 kΩ and 470 Ω suggestions and required manual band choices
+on the other two. Tolerance and band direction should be checked against the
+visible part. These photo checks cover a small set of lighting conditions. Test
+your own camera and lighting before relying on automatic readings at the bench.
+
+A live LM358 lookup returned a valid PDF from [Texas Instruments](https://www.ti.com/lit/ds/symlink/lm358.pdf)
+after checking AllDataSheet.
 
 ## License
 

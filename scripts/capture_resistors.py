@@ -68,7 +68,6 @@ def main():
         window = MainWindow(temporary)
         window.resize(1440, 900)
         window.show()
-        window.inspection_mode.setCurrentIndex(1)
         try:
             for kind, filename in (("THT", "17-resistor-tht.png"), ("SMD", "18-resistor-smd.png")):
                 image, roi = example_image(kind)
